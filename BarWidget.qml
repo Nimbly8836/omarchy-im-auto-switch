@@ -27,10 +27,21 @@ BarWidget {
   property bool previewIsTerminal: true
   property bool previewWillRestore: true
   property bool previewFcitxAvailable: true
+  property string previewCurrentIm: ""
+  property string previewCurrentImName: ""
+  property string previewCurrentImLabel: ""
+  property string previewPreferredIm: ""
+  property string previewEnglishIm: ""
+  property string previewRestoreTargetName: ""
+  property var previewAvailableIms: []
   property bool popupOpen: false
 
   function close() {
     popupOpen = false
+  }
+
+  onPopupOpenChanged: {
+    if (popupOpen && root.imService) root.imService.refreshIms()
   }
 
   readonly property bool autoEnabled: imService ? imService.enabled : previewEnabled
@@ -38,7 +49,15 @@ BarWidget {
   readonly property bool detectPasswordPrompt: imService ? imService.detectPasswordPrompt : true
   readonly property bool fcitxAvailable: imService ? imService.fcitxAvailable : previewFcitxAvailable
   readonly property bool isChinese: imService ? imService.isChinese : previewChinese
-  readonly property string currentIm: imService ? imService.currentIm : (previewChinese ? "pinyin" : "keyboard-us")
+  readonly property string currentIm: imService
+    ? imService.currentIm
+    : (previewCurrentIm || (previewChinese ? "pinyin" : "keyboard-us"))
+  readonly property string currentImName: imService ? imService.currentImName : previewCurrentImName
+  readonly property string currentImLabel: imService ? imService.currentImLabel : previewCurrentImLabel
+  readonly property var availableIms: imService ? imService.availableIms : previewAvailableIms
+  readonly property string preferredIm: imService ? imService.preferredIm : previewPreferredIm
+  readonly property string englishIm: imService ? imService.englishIm : previewEnglishIm
+  readonly property string restoreTargetName: imService ? imService.restoreTargetName : previewRestoreTargetName
   readonly property string windowClass: imService ? imService.windowClass : previewWindowClass
   readonly property bool isTerminal: imService ? imService.isTerminal : previewIsTerminal
   readonly property string terminalProcess: imService ? imService.terminalProcess : previewTerminalProcess
@@ -48,6 +67,44 @@ BarWidget {
   readonly property bool willRestore: imService ? imService.willRestore : (previewRuleActive && previewWillRestore)
   readonly property var englishProcesses: imService ? imService.englishProcesses : ["vim", "nvim", "yazi", "sudo", "ssh"]
   readonly property var englishClasses: imService ? imService.englishClasses : ["Bitwarden", "KeePassXC", "pinentry"]
+
+  readonly property int nonEnglishCount: {
+    var count = 0
+    for (var i = 0; i < availableIms.length; i++) {
+      if (availableIms[i] && !availableIms[i].isEnglish) count++
+    }
+    return count
+  }
+
+  readonly property int englishCount: {
+    var count = 0
+    for (var i = 0; i < availableIms.length; i++) {
+      if (availableIms[i] && availableIms[i].isEnglish) count++
+    }
+    return count
+  }
+
+  readonly property bool showImPicker: nonEnglishCount > 1 || englishCount > 1
+
+  readonly property string activeImDisplayName: {
+    if (!root.fcitxAvailable) return strings.t("status.noFcitx")
+    if (root.isChinese) {
+      return root.currentImName || strings.t("status.chinese")
+    }
+    if (root.englishCount > 1 && root.currentImName) {
+      return root.currentImName
+    }
+    return strings.t("status.english")
+  }
+
+  readonly property string pinnedPreferredName: {
+    if (!root.preferredIm) return ""
+    for (var i = 0; i < root.availableIms.length; i++) {
+      var item = root.availableIms[i]
+      if (item && item.id === root.preferredIm) return item.name || item.id
+    }
+    return root.preferredIm
+  }
 
   readonly property bool processInRules: SafeText.containsCaseInsensitive(englishProcesses, terminalProcess)
   readonly property bool classInRules: SafeText.containsCaseInsensitive(englishClasses, windowClass)
@@ -73,7 +130,16 @@ BarWidget {
 
   readonly property string barLabel: {
     if (!root.fcitxAvailable) return "\u{F0E06}"
-    var base = root.isChinese ? strings.t("bar.labelZh") : strings.t("bar.labelEn")
+    var base
+    if (root.isChinese) {
+      base = (root.nonEnglishCount > 1 && root.currentImLabel)
+        ? SafeText.sanitizeText(root.currentImLabel, 4)
+        : strings.t("bar.labelZh")
+    } else {
+      base = (root.englishCount > 1 && root.currentImLabel)
+        ? SafeText.sanitizeText(root.currentImLabel, 4)
+        : strings.t("bar.labelEn")
+    }
     if (root.bar && root.bar.vertical) return base
     if (root.autoEnabled && root.ruleActive && !root.isChinese) return "\u{F033E} " + base
     return base
@@ -81,7 +147,7 @@ BarWidget {
 
   readonly property string sanitizedTooltip: {
     if (!root.fcitxAvailable) return SafeText.sanitizeText(strings.t("status.noFcitx"), 96)
-    var imLabel = root.isChinese ? strings.t("status.chinese") : strings.t("status.english")
+    var imLabel = root.activeImDisplayName
     var autoLabel = root.autoEnabled ? strings.t("status.autoOn") : strings.t("status.autoOff")
     var top = root.ruleSummary
       ? strings.t("tooltip.withRule").arg(imLabel).arg(autoLabel).arg(root.ruleSummary)
@@ -184,9 +250,7 @@ BarWidget {
 
               PlainText {
                 width: parent.width
-                text: !root.fcitxAvailable
-                  ? strings.t("status.noFcitx")
-                  : (root.isChinese ? strings.t("status.chinese") : strings.t("status.english"))
+                text: root.activeImDisplayName
                 font.pixelSize: Style.font.subtitle
                 font.bold: true
                 elide: Text.ElideRight
@@ -220,10 +284,110 @@ BarWidget {
           PlainText {
             width: parent.width
             visible: root.ruleActive && root.willRestore
-            text: "\u{F099B} " + strings.t("status.willRestore")
+            text: "\u{F099B} " + (
+              root.nonEnglishCount > 1 && root.restoreTargetName
+                ? strings.t("status.willRestoreNamed").arg(root.restoreTargetName)
+                : strings.t("status.willRestore")
+            )
             font.pixelSize: Style.font.caption
             color: Commons.Color.accent
             elide: Text.ElideRight
+          }
+        }
+      }
+
+      // Multi-IM direct switcher & default target pin controls
+      Column {
+        width: parent.width
+        spacing: Style.space(6)
+        visible: root.fcitxAvailable && root.showImPicker
+
+        Item {
+          width: parent.width
+          height: Math.max(imListTitle.implicitHeight, imTargetHint.implicitHeight)
+
+          PlainText {
+            id: imListTitle
+            anchors.left: parent.left
+            anchors.verticalCenter: parent.verticalCenter
+            text: strings.t("section.inputMethods")
+            font.pixelSize: Style.font.bodySmall
+            opacity: 0.65
+          }
+
+          PlainText {
+            id: imTargetHint
+            anchors.left: imListTitle.right
+            anchors.leftMargin: Style.space(8)
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            horizontalAlignment: Text.AlignRight
+            visible: root.nonEnglishCount > 1
+            text: root.pinnedPreferredName
+              ? strings.t("im.targetPinned").arg(root.pinnedPreferredName)
+              : strings.t("im.targetAuto")
+            font.pixelSize: Style.font.caption
+            color: root.pinnedPreferredName ? Commons.Color.accent : Commons.Color.popups.text
+            opacity: root.pinnedPreferredName ? 1.0 : 0.65
+            elide: Text.ElideRight
+          }
+        }
+
+        Repeater {
+          model: root.availableIms
+
+          Item {
+            id: imRow
+            width: parent.width
+            height: Math.max(imSelectBtn.implicitHeight, pinBtn.visible ? pinBtn.implicitHeight : 0)
+
+            readonly property bool isCurrent: modelData.id === root.currentIm
+            readonly property bool canPin: (modelData.isEnglish && root.englishCount > 1)
+              || (!modelData.isEnglish && root.nonEnglishCount > 1)
+            readonly property bool isPinned: modelData.isEnglish
+              ? (modelData.id === root.englishIm)
+              : (modelData.id === root.preferredIm)
+
+            Button {
+              id: imSelectBtn
+              anchors.left: parent.left
+              anchors.right: pinBtn.visible ? pinBtn.left : parent.right
+              anchors.rightMargin: pinBtn.visible ? Style.space(6) : 0
+              anchors.verticalCenter: parent.verticalCenter
+              bordered: true
+              leftAlign: true
+              selected: imRow.isCurrent
+              foreground: Commons.Color.popups.text
+              iconText: imRow.isCurrent ? "\u{F012C}" : ""
+              text: SafeText.sanitizeText(modelData.name || modelData.id, 32)
+              onClicked: if (root.imService) root.imService.setIm(modelData.id)
+            }
+
+            Button {
+              id: pinBtn
+              visible: imRow.canPin
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              bordered: true
+              selected: imRow.isPinned
+              foreground: Commons.Color.popups.text
+              iconText: imRow.isPinned ? "\u{F0403}" : "\u{F0404}"
+              horizontalPadding: Style.space(8)
+              tooltipText: SafeText.sanitizeText(
+                imRow.isPinned
+                  ? strings.t("tooltip.unpinTarget")
+                  : (modelData.isEnglish ? strings.t("tooltip.pinEnglish") : strings.t("tooltip.pinPreferred")),
+                120
+              )
+              onClicked: {
+                if (!root.imService) return
+                if (modelData.isEnglish) {
+                  root.imService.setEnglishIm(imRow.isPinned ? "" : modelData.id)
+                } else {
+                  root.imService.setPreferredIm(imRow.isPinned ? "" : modelData.id)
+                }
+              }
+            }
           }
         }
       }

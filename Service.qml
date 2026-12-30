@@ -15,7 +15,14 @@ Item {
   property bool detectPasswordPrompt: true
   property bool fcitxAvailable: true
   property string currentIm: "keyboard-us"
+  property string currentImName: ""
+  property string currentImLabel: ""
   property bool isChinese: false
+  property var availableIms: []
+  property string preferredIm: ""
+  property string englishIm: ""
+  property string lastNonEnglishIm: ""
+  property string restoreTargetName: ""
   property string windowClass: ""
   property string windowTitle: ""
   property bool isTerminal: false
@@ -33,6 +40,10 @@ Item {
   readonly property string scriptPath: String(Qt.resolvedUrl("im_switcher.py")).replace(/^file:\/\//, "")
   readonly property bool sessionLocked: !!(shell && shell.sessionLocked)
   readonly property string liveInputMethod: String((Commons.InputMethodState.state && Commons.InputMethodState.state.current) || "")
+  readonly property string liveMethodsKey: {
+    var list = Commons.InputMethodState.state && Commons.InputMethodState.state.methods
+    return Array.isArray(list) ? list.join(",") : ""
+  }
 
   function sendCommand(payload) {
     if (!daemon.running) return false
@@ -57,7 +68,30 @@ Item {
     root.detectPasswordPrompt = !!data.detectPasswordPrompt
     root.fcitxAvailable = !!data.fcitxAvailable
     root.currentIm = SafeText.cleanPlainText(data.currentIm || "", 48)
+    root.currentImName = SafeText.cleanPlainText(data.currentImName || "", 48)
+    root.currentImLabel = SafeText.cleanPlainText(data.currentImLabel || "", 6)
     root.isChinese = !!data.isChinese
+    if (Array.isArray(data.availableIms)) {
+      var cleanedIms = []
+      for (var i = 0; i < data.availableIms.length && cleanedIms.length < 32; i++) {
+        var item = data.availableIms[i]
+        if (!item || typeof item !== "object") continue
+        var imId = SafeText.cleanPlainText(item.id || "", 48)
+        if (!imId) continue
+        cleanedIms.push({
+          id: imId,
+          name: SafeText.cleanPlainText(item.name || imId, 48),
+          label: SafeText.cleanPlainText(item.label || "", 6),
+          lang: SafeText.cleanPlainText(item.lang || "", 16),
+          isEnglish: !!item.isEnglish
+        })
+      }
+      root.availableIms = cleanedIms
+    }
+    root.preferredIm = SafeText.cleanPlainText(data.preferredIm || "", 48)
+    root.englishIm = SafeText.cleanPlainText(data.englishIm || "", 48)
+    root.lastNonEnglishIm = SafeText.cleanPlainText(data.lastNonEnglishIm || "", 48)
+    root.restoreTargetName = SafeText.cleanPlainText(data.restoreTargetName || "", 48)
     root.windowClass = SafeText.cleanPlainText(data.windowClass || "", 64)
     root.windowTitle = SafeText.cleanPlainText(data.windowTitle || "", 80)
     root.isTerminal = !!data.isTerminal
@@ -97,6 +131,32 @@ Item {
     sendCommand({ cmd: "toggle_im" })
   }
 
+  function setIm(imName) {
+    var target = SafeText.cleanPlainText(imName || "", 48)
+    if (!target) return
+    sendCommand({ cmd: "set_im", value: target })
+  }
+
+  function cycleIm() {
+    sendCommand({ cmd: "cycle_im" })
+  }
+
+  function setPreferredIm(imName) {
+    var target = SafeText.cleanPlainText(imName || "", 48)
+    root.preferredIm = target
+    sendCommand({ cmd: "set_preferred_im", value: target })
+  }
+
+  function setEnglishIm(imName) {
+    var target = SafeText.cleanPlainText(imName || "", 48)
+    root.englishIm = target
+    sendCommand({ cmd: "set_english_im", value: target })
+  }
+
+  function refreshIms() {
+    sendCommand({ cmd: "refresh_ims" })
+  }
+
   function toggleProcessRule(procName) {
     var target = SafeText.cleanPlainText(procName || root.terminalProcess, 48)
     if (!target) return
@@ -129,6 +189,10 @@ Item {
     sendCommand({ cmd: "im_state_hint", current: root.currentIm })
   }
 
+  onLiveMethodsKeyChanged: {
+    if (root.liveMethodsKey) sendCommand({ cmd: "refresh_ims" })
+  }
+
   ShellIpc {
     target: "leat_lk.im-auto-switch"
 
@@ -148,6 +212,22 @@ Item {
       root.toggleIm()
     }
 
+    function setIm(imName: string): void {
+      root.setIm(imName)
+    }
+
+    function cycleIm(): void {
+      root.cycleIm()
+    }
+
+    function setPreferredIm(imName: string): void {
+      root.setPreferredIm(imName)
+    }
+
+    function setEnglishIm(imName: string): void {
+      root.setEnglishIm(imName)
+    }
+
     function refresh(): void {
       root.refresh()
     }
@@ -156,7 +236,11 @@ Item {
       return JSON.stringify({
         enabled: root.enabled,
         currentIm: root.currentIm,
+        currentImName: root.currentImName,
         isChinese: root.isChinese,
+        preferredIm: root.preferredIm,
+        englishIm: root.englishIm,
+        availableIms: root.availableIms,
         ruleActive: root.ruleActive,
         ruleType: root.ruleType,
         ruleDetail: root.ruleDetail,

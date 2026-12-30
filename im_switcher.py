@@ -3,8 +3,9 @@
 
 Uses Hyprland's native UNIX sockets (0% CPU when outside terminals), Kitty's
 remote-control socket for exact active tab/pane process detection, /proc + tmux
-fallback for other terminals, and termios ICANON && !ECHO detection for
-terminal password prompts.
+fallback for other terminals, termios ICANON && !ECHO detection for terminal
+password prompts, and Fcitx5 D-Bus group metadata for accurate multi-IM
+selection and restoration.
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ from typing import Any
 CONFIG_PATH = os.path.expanduser("~/.config/omarchy/im-auto-switch.json")
 MAX_CONFIG_BYTES = 65536
 MAX_RULES_PER_LIST = 120
+MAX_IMS = 32
 MAX_STRING_LEN = 80
 TERMINAL_POLL_SECONDS = 0.25
 FOCUS_SETTLE_SECONDS = 0.06
@@ -70,6 +72,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "enabled": True,
     "restoreOnLeave": True,
     "detectPasswordPrompt": True,
+    "preferredIm": "",
+    "englishIm": "",
     "englishProcesses": [
         "vim",
         "nvim",
@@ -146,6 +150,13 @@ def clean_str(value: Any, max_len: int = MAX_STRING_LEN) -> str:
     return text
 
 
+def clean_im_id(value: Any) -> str:
+    raw = clean_str(value, 48)
+    if not raw or " " in raw or raw.startswith("-"):
+        return ""
+    return raw
+
+
 def normalize_rule_list(raw: Any, fallback: list[str]) -> list[str]:
     if not isinstance(raw, list):
         return list(fallback)
@@ -170,6 +181,8 @@ def load_config(path: str = CONFIG_PATH) -> dict[str, Any]:
         "enabled": bool(DEFAULT_CONFIG["enabled"]),
         "restoreOnLeave": bool(DEFAULT_CONFIG["restoreOnLeave"]),
         "detectPasswordPrompt": bool(DEFAULT_CONFIG["detectPasswordPrompt"]),
+        "preferredIm": str(DEFAULT_CONFIG["preferredIm"]),
+        "englishIm": str(DEFAULT_CONFIG["englishIm"]),
         "englishProcesses": list(DEFAULT_CONFIG["englishProcesses"]),
         "englishClasses": list(DEFAULT_CONFIG["englishClasses"]),
         "englishTitlePatterns": list(DEFAULT_CONFIG["englishTitlePatterns"]),
@@ -191,6 +204,12 @@ def load_config(path: str = CONFIG_PATH) -> dict[str, Any]:
             cfg["restoreOnLeave"] = data["restoreOnLeave"]
         if isinstance(data.get("detectPasswordPrompt"), bool):
             cfg["detectPasswordPrompt"] = data["detectPasswordPrompt"]
+        if isinstance(data.get("preferredIm"), str):
+            pref = clean_im_id(data["preferredIm"])
+            cfg["preferredIm"] = pref if pref and not is_direct_english_im(pref) else ""
+        if isinstance(data.get("englishIm"), str):
+            eng = clean_im_id(data["englishIm"])
+            cfg["englishIm"] = eng if eng and is_direct_english_im(eng) else ""
         cfg["englishProcesses"] = normalize_rule_list(
             data.get("englishProcesses"), DEFAULT_CONFIG["englishProcesses"]
         )
@@ -224,6 +243,137 @@ def save_config(cfg: dict[str, Any], path: str = CONFIG_PATH) -> None:
 def is_direct_english_im(im_name: str) -> bool:
     name = (im_name or "").strip().lower()
     return not name or name.startswith("keyboard-")
+
+
+def short_im_label(im_id: str, label: str, display_name: str) -> str:
+    cleaned_label = clean_str(label, 6)
+    if is_direct_english_im(im_id):
+        if cleaned_label and len(cleaned_label) <= 4:
+            return cleaned_label.upper()
+        suffix = im_id.split("-", 1)[1] if "-" in im_id else "EN"
+        return clean_str(suffix, 4).upper() or "EN"
+    if cleaned_label and len(cleaned_label) <= 4:
+        return cleaned_label
+    fallback = clean_str(display_name or im_id, 4)
+    return fallback[:2] if len(fallback) > 2 else fallback
+
+
+def parse_full_group_info(data: Any) -> tuple[str, list[dict[str, Any]]]:
+    """Parses Fcitx5 Controller1 FullInputMethodGroupInfo JSON `data` array."""
+    if not isinstance(data, list) or len(data) < 5:
+        return ("", [])
+    default_im = clean_im_id(data[1])
+    raw_items = data[4]
+    if not isinstance(raw_items, list):
+        return (default_im, [])
+
+    seen: set[str] = set()
+    ims: list[dict[str, Any]] = []
+    for entry in raw_items:
+        if not isinstance(entry, list) or len(entry) < 6:
+            continue
+        im_id = clean_im_id(entry[0])
+        if not im_id or im_id in seen:
+            continue
+        seen.add(im_id)
+        name = clean_str(entry[1], 48)
+        native_name = clean_str(entry[2], 48)
+        label = clean_str(entry[4], 12)
+        lang = clean_str(entry[5], 16)
+        display_name = native_name or name or im_id
+        ims.append(
+            {
+                "id": im_id,
+                "name": display_name,
+                "label": short_im_label(im_id, label, display_name),
+                "lang": lang,
+                "isEnglish": is_direct_english_im(im_id),
+            }
+        )
+        if len(ims) >= MAX_IMS:
+            break
+    return (default_im, ims)
+
+
+def parse_fcitx_profile_text(raw: str, group_name: str = "") -> tuple[str, list[dict[str, Any]]]:
+    """Fallback parser for ~/.config/fcitx5/profile when D-Bus info is unavailable."""
+    groups: dict[str, dict[str, Any]] = {}
+    group_order: list[str] = []
+    section = ""
+    for raw_line in raw.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1].strip()
+            continue
+        if "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if section == "GroupOrder":
+            if val:
+                group_order.append(val)
+        elif section.startswith("Groups/"):
+            parts = section.split("/")
+            grp_idx = parts[1] if len(parts) >= 2 else ""
+            if not grp_idx:
+                continue
+            grp = groups.setdefault(grp_idx, {"name": "", "default": "", "items": []})
+            if len(parts) == 2:
+                if key == "Name":
+                    grp["name"] = val
+                elif key == "DefaultIM":
+                    grp["default"] = clean_im_id(val)
+            elif len(parts) == 4 and parts[2] == "Items" and key == "Name":
+                try:
+                    item_idx = int(parts[3])
+                except ValueError:
+                    item_idx = len(grp["items"])
+                im_id = clean_im_id(val)
+                if im_id:
+                    grp["items"].append((item_idx, im_id))
+
+    selected: dict[str, Any] | None = None
+    target_name = group_name or (group_order[0] if group_order else "")
+    if target_name:
+        for grp in groups.values():
+            if grp["name"] == target_name:
+                selected = grp
+                break
+    if selected is None and groups:
+        first_key = sorted(groups.keys(), key=lambda x: int(x) if x.isdigit() else 9999)[0]
+        selected = groups[first_key]
+    if selected is None:
+        return ("", [])
+
+    seen: set[str] = set()
+    ims: list[dict[str, Any]] = []
+    for _idx, im_id in sorted(selected["items"], key=lambda x: x[0]):
+        if im_id in seen:
+            continue
+        seen.add(im_id)
+        ims.append(
+            {
+                "id": im_id,
+                "name": im_id,
+                "label": short_im_label(im_id, "", im_id),
+                "lang": "",
+                "isEnglish": is_direct_english_im(im_id),
+            }
+        )
+        if len(ims) >= MAX_IMS:
+            break
+    return (selected["default"], ims)
+
+
+def default_fcitx_profile_path() -> str:
+    fcitx_home = os.environ.get("FCITX_CONFIG_HOME", "").strip()
+    if fcitx_home:
+        return os.path.join(os.path.expanduser(fcitx_home), "profile")
+    xdg_home = os.environ.get("XDG_CONFIG_HOME", "").strip() or os.path.expanduser("~/.config")
+    return os.path.join(os.path.expanduser(xdg_home), "fcitx5", "profile")
 
 
 def is_terminal_window(win: dict[str, Any]) -> bool:
@@ -650,29 +800,114 @@ class FcitxController:
                 timeout=0.4,
                 check=False,
             )
-            im_name = clean_str(r_name.stdout.strip(), 48) if r_name.returncode == 0 else ""
+            im_name = clean_im_id(r_name.stdout.strip()) if r_name.returncode == 0 else ""
             return (True, state, im_name)
         except Exception:
             return (False, 0, "")
 
-    def set_english(self) -> None:
+    def list_group_ims(self) -> tuple[str, list[dict[str, Any]]]:
+        """Returns (group_default_im, available_ims) for the active Fcitx5 group."""
+        group_name = ""
         try:
+            r_grp = subprocess.run(
+                [
+                    "busctl",
+                    "--user",
+                    "--timeout=0.4s",
+                    "--json=short",
+                    "call",
+                    "org.fcitx.Fcitx5",
+                    "/controller",
+                    "org.fcitx.Fcitx.Controller1",
+                    "CurrentInputMethodGroup",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=0.5,
+                check=False,
+            )
+            if r_grp.returncode == 0 and r_grp.stdout.strip():
+                grp_data = json.loads(r_grp.stdout).get("data")
+                if isinstance(grp_data, list) and grp_data and isinstance(grp_data[0], str):
+                    group_name = clean_str(grp_data[0], 64)
+            if group_name:
+                r_info = subprocess.run(
+                    [
+                        "busctl",
+                        "--user",
+                        "--timeout=0.4s",
+                        "--json=short",
+                        "call",
+                        "org.fcitx.Fcitx5",
+                        "/controller",
+                        "org.fcitx.Fcitx.Controller1",
+                        "FullInputMethodGroupInfo",
+                        "s",
+                        group_name,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=0.5,
+                    check=False,
+                )
+                if r_info.returncode == 0 and r_info.stdout.strip():
+                    parsed = parse_full_group_info(json.loads(r_info.stdout).get("data"))
+                    if parsed[1]:
+                        return parsed
+        except Exception:
+            pass
+
+        # Fallback: parse Fcitx5 profile directly if busctl/D-Bus query failed.
+        try:
+            profile_path = default_fcitx_profile_path()
+            if os.path.isfile(profile_path) and os.path.getsize(profile_path) <= MAX_CONFIG_BYTES:
+                with open(profile_path, "r", encoding="utf-8", errors="replace") as fh:
+                    return parse_fcitx_profile_text(fh.read(), group_name)
+        except Exception:
+            pass
+        return ("", [])
+
+    def set_im(self, im_name: str) -> None:
+        target = clean_im_id(im_name)
+        if not target:
+            return
+        try:
+            subprocess.run(
+                ["fcitx5-remote", "-s", target],
+                capture_output=True,
+                timeout=0.4,
+                check=False,
+            )
+        except Exception:
+            pass
+
+    def set_english(self, english_im: str = "") -> None:
+        target = clean_im_id(english_im)
+        try:
+            if target and is_direct_english_im(target):
+                self.set_im(target)
+                avail, _state, cur = self.query()
+                if avail and cur == target:
+                    return
             subprocess.run(["fcitx5-remote", "-c"], capture_output=True, timeout=0.4, check=False)
         except Exception:
             pass
 
     def restore_im(self, im_name: str) -> None:
+        target = clean_im_id(im_name)
         try:
+            if target and not is_direct_english_im(target):
+                # Switch directly via -s first so multi-Chinese-IM setups don't
+                # flash Fcitx5's DefaultIM before landing on the desired IM.
+                self.set_im(target)
+                avail, state, cur = self.query()
+                if avail and state in (1, 2) and cur == target:
+                    return
             subprocess.run(["fcitx5-remote", "-o"], capture_output=True, timeout=0.4, check=False)
-            if im_name and not is_direct_english_im(im_name):
+            if target and not is_direct_english_im(target):
                 avail, _state, cur = self.query()
-                if avail and cur and cur != im_name:
-                    subprocess.run(
-                        ["fcitx5-remote", "-s", im_name],
-                        capture_output=True,
-                        timeout=0.4,
-                        check=False,
-                    )
+                if avail and cur and cur != target:
+                    self.set_im(target)
         except Exception:
             pass
 
@@ -704,12 +939,15 @@ class AutoSwitchDaemon:
         self.fcitx_available = False
         self.fcitx_state = 0
         self.current_im = ""
+        self.available_ims: list[dict[str, Any]] = []
+        self.group_default_im = ""
+        self.last_non_english_im = ""
 
         self.matched_rule_type = ""
         self.matched_rule_detail = ""
         self.active_rule_key = ""
 
-        # Map window_addr -> saved Chinese IM name to restore when rule clears.
+        # Map window_addr -> saved non-English IM name to restore when rule clears.
         self.restore_per_window: dict[str, str] = {}
         # Modal/overlay restore (for polkit/lock overlays).
         self.modal_restore_im = ""
@@ -717,23 +955,100 @@ class AutoSwitchDaemon:
         self._last_emitted_json = ""
         self._stdin_buf = ""
 
+    def _im_ids(self) -> set[str]:
+        return {str(item.get("id") or "") for item in self.available_ims if item.get("id")}
+
+    def _im_entry(self, im_id: str) -> dict[str, Any] | None:
+        for item in self.available_ims:
+            if item.get("id") == im_id:
+                return item
+        return None
+
+    def _is_known_or_unlisted(self, im_id: str) -> bool:
+        if not im_id:
+            return False
+        ids = self._im_ids()
+        return not ids or im_id in ids
+
+    def resolve_english_im(self) -> str:
+        pinned = clean_im_id(self.cfg.get("englishIm", ""))
+        if pinned and is_direct_english_im(pinned) and self._is_known_or_unlisted(pinned):
+            return pinned
+        return ""
+
+    def resolve_active_im(self, saved_im: str = "") -> str:
+        """Determines which non-English IM to switch to or restore.
+
+        Priority:
+        1. User-pinned `preferredIm` (if valid in the current Fcitx5 group)
+        2. Per-window / modal `saved_im` captured before entering a rule
+        3. Last observed non-English IM (`last_non_english_im`)
+        4. Current Fcitx5 group's `DefaultIM` (if non-English)
+        5. First non-English IM in the current Fcitx5 group
+        """
+        pinned = clean_im_id(self.cfg.get("preferredIm", ""))
+        if pinned and not is_direct_english_im(pinned) and self._is_known_or_unlisted(pinned):
+            return pinned
+
+        saved = clean_im_id(saved_im)
+        if saved and not is_direct_english_im(saved) and self._is_known_or_unlisted(saved):
+            return saved
+
+        last = clean_im_id(self.last_non_english_im)
+        if last and not is_direct_english_im(last) and self._is_known_or_unlisted(last):
+            return last
+
+        grp_def = clean_im_id(self.group_default_im)
+        if grp_def and not is_direct_english_im(grp_def) and self._is_known_or_unlisted(grp_def):
+            return grp_def
+
+        for item in self.available_ims:
+            im_id = str(item.get("id") or "")
+            if im_id and not is_direct_english_im(im_id):
+                return im_id
+        return ""
+
+    def _record_current_im(self, im_name: str) -> None:
+        cleaned = clean_im_id(im_name)
+        if cleaned and not is_direct_english_im(cleaned):
+            self.last_non_english_im = cleaned
+
     def emit_state(self, force: bool = False) -> None:
-        will_restore = bool(
-            self.cfg.get("restoreOnLeave", True)
-            and (
-                (self.window_addr and self.window_addr in self.restore_per_window)
-                or bool(self.modal_restore_im)
-            )
+        saved_target = ""
+        if self.cfg.get("restoreOnLeave", True):
+            if self.modal_restore_im:
+                saved_target = self.modal_restore_im
+            elif self.window_addr and self.window_addr in self.restore_per_window:
+                saved_target = self.restore_per_window[self.window_addr]
+        will_restore = bool(saved_target)
+        restore_target_id = self.resolve_active_im(saved_target) if will_restore else ""
+        restore_entry = self._im_entry(restore_target_id) if restore_target_id else None
+        restore_target_name = (
+            str(restore_entry.get("name") or restore_target_id)
+            if restore_entry
+            else restore_target_id
         )
+
+        cur_entry = self._im_entry(self.current_im)
+        cur_name = str(cur_entry.get("name") or "") if cur_entry else ""
+        cur_label = str(cur_entry.get("label") or "") if cur_entry else ""
+
         payload = {
             "enabled": bool(self.cfg["enabled"]),
             "restoreOnLeave": bool(self.cfg["restoreOnLeave"]),
             "detectPasswordPrompt": bool(self.cfg["detectPasswordPrompt"]),
             "fcitxAvailable": self.fcitx_available,
             "currentIm": self.current_im,
+            "currentImName": cur_name,
+            "currentImLabel": cur_label,
             "isChinese": self.fcitx_available
-            and self.fcitx_state == 2
+            and self.fcitx_state in (1, 2)
             and not is_direct_english_im(self.current_im),
+            "availableIms": self.available_ims,
+            "preferredIm": self.cfg.get("preferredIm", ""),
+            "englishIm": self.cfg.get("englishIm", ""),
+            "lastNonEnglishIm": self.last_non_english_im,
+            "restoreTargetName": restore_target_name,
             "windowClass": self.window_class,
             "windowTitle": self.window_title,
             "isTerminal": self.is_terminal,
@@ -758,6 +1073,16 @@ class AutoSwitchDaemon:
         self.fcitx_available = avail
         self.fcitx_state = state
         self.current_im = im
+        if avail and state in (1, 2):
+            self._record_current_im(im)
+
+    def refresh_ims(self) -> None:
+        default_im, ims = self.fcitx.list_group_ims()
+        if ims:
+            self.available_ims = ims
+            self.group_default_im = default_im
+            if not self.last_non_english_im and default_im and not is_direct_english_im(default_im):
+                self.last_non_english_im = default_im
 
     def refresh_window(self) -> bool:
         win = self.hypr.active_window()
@@ -820,7 +1145,7 @@ class AutoSwitchDaemon:
                 # Entered a matched English-only rule context.
                 if (
                     self.fcitx_available
-                    and self.fcitx_state == 2
+                    and self.fcitx_state in (1, 2)
                     and not is_direct_english_im(self.current_im)
                 ):
                     if is_modal_rule:
@@ -828,19 +1153,24 @@ class AutoSwitchDaemon:
                             self.modal_restore_im = self.current_im
                     elif self.window_addr:
                         self.restore_per_window.setdefault(self.window_addr, self.current_im)
-                    self.fcitx.set_english()
+                    self.fcitx.set_english(self.resolve_english_im())
                     self.refresh_fcitx()
             else:
                 # Left a rule context (or focused a non-rule window).
                 if self.cfg.get("restoreOnLeave", True) and self.fcitx_available:
-                    target_im = ""
+                    saved_im = ""
                     if prev_key.startswith(("layer:", "session_lock:")) and self.modal_restore_im:
-                        target_im = self.modal_restore_im
+                        saved_im = self.modal_restore_im
                         self.modal_restore_im = ""
                     elif self.window_addr and self.window_addr in self.restore_per_window:
-                        target_im = self.restore_per_window.pop(self.window_addr)
+                        saved_im = self.restore_per_window.pop(self.window_addr)
 
-                    if target_im and self.fcitx_state == 1:
+                    if (
+                        saved_im
+                        and self.fcitx_state in (1, 2)
+                        and is_direct_english_im(self.current_im)
+                    ):
+                        target_im = self.resolve_active_im(saved_im)
                         self.fcitx.restore_im(target_im)
                         self.refresh_fcitx()
 
@@ -880,11 +1210,80 @@ class AutoSwitchDaemon:
             self.refresh_terminal_state()
             self.evaluate_and_apply(allow_switch=True)
         elif cmd == "toggle_im":
-            self.fcitx.toggle()
+            self.refresh_fcitx()
+            if self.fcitx_available and not is_direct_english_im(self.current_im):
+                self._record_current_im(self.current_im)
+                self.fcitx.set_english(self.resolve_english_im())
+            elif self.fcitx_available:
+                target = self.resolve_active_im()
+                if target:
+                    self.fcitx.restore_im(target)
+                else:
+                    self.fcitx.toggle()
+            else:
+                self.fcitx.toggle()
             self.refresh_fcitx()
             # If the user manually toggled IM while in a non-rule state, clear stale restore.
             if not self.active_rule_key and self.window_addr:
                 self.restore_per_window.pop(self.window_addr, None)
+            self.emit_state(force=True)
+        elif cmd == "set_im":
+            target = clean_im_id(msg.get("value") or "")
+            if target:
+                if is_direct_english_im(target):
+                    self.fcitx.set_english(target)
+                else:
+                    self._record_current_im(target)
+                    self.fcitx.restore_im(target)
+                self.refresh_fcitx()
+                if not self.active_rule_key and self.window_addr:
+                    self.restore_per_window.pop(self.window_addr, None)
+                self.emit_state(force=True)
+        elif cmd == "cycle_im":
+            if not self.available_ims:
+                self.refresh_ims()
+            self.refresh_fcitx()
+            ids = [str(item.get("id") or "") for item in self.available_ims if item.get("id")]
+            if len(ids) >= 2:
+                try:
+                    idx = ids.index(self.current_im)
+                    next_im = ids[(idx + 1) % len(ids)]
+                except ValueError:
+                    next_im = ids[0]
+                if is_direct_english_im(next_im):
+                    self.fcitx.set_english(next_im)
+                else:
+                    self._record_current_im(next_im)
+                    self.fcitx.restore_im(next_im)
+                self.refresh_fcitx()
+                if not self.active_rule_key and self.window_addr:
+                    self.restore_per_window.pop(self.window_addr, None)
+                self.emit_state(force=True)
+            else:
+                self.fcitx.toggle()
+                self.refresh_fcitx()
+                self.emit_state(force=True)
+        elif cmd == "set_preferred_im":
+            raw_val = msg.get("value")
+            target = clean_im_id(raw_val or "") if isinstance(raw_val, str) else ""
+            if not target:
+                self.cfg["preferredIm"] = ""
+            elif not is_direct_english_im(target) and self._is_known_or_unlisted(target):
+                self.cfg["preferredIm"] = target
+                self._record_current_im(target)
+            save_config(self.cfg)
+            self.emit_state(force=True)
+        elif cmd == "set_english_im":
+            raw_val = msg.get("value")
+            target = clean_im_id(raw_val or "") if isinstance(raw_val, str) else ""
+            if not target:
+                self.cfg["englishIm"] = ""
+            elif is_direct_english_im(target) and self._is_known_or_unlisted(target):
+                self.cfg["englishIm"] = target
+            save_config(self.cfg)
+            self.emit_state(force=True)
+        elif cmd == "refresh_ims":
+            self.refresh_ims()
             self.emit_state(force=True)
         elif cmd == "toggle_process_rule":
             val = clean_str(msg.get("value") or "", 48)
@@ -923,13 +1322,17 @@ class AutoSwitchDaemon:
             self.session_locked = bool(msg.get("value"))
             self.evaluate_and_apply(allow_switch=True)
         elif cmd == "im_state_hint":
-            hinted = clean_str(msg.get("current") or "", 48)
+            hinted = clean_im_id(msg.get("current") or "")
             if hinted:
                 self.fcitx_available = True
                 self.current_im = hinted
                 self.fcitx_state = 1 if is_direct_english_im(hinted) else 2
+                self._record_current_im(hinted)
+                if not self._im_entry(hinted):
+                    self.refresh_ims()
                 self.emit_state()
         elif cmd == "refresh":
+            self.refresh_ims()
             self.refresh_window()
             self.refresh_terminal_state()
             self.refresh_fcitx()
@@ -954,6 +1357,7 @@ class AutoSwitchDaemon:
         os.set_blocking(sys.stdin.fileno(), False)
         self.hypr.connect_events()
         self.active_layers = self.hypr.active_layers()
+        self.refresh_ims()
         self.refresh_window()
         self.refresh_terminal_state()
         self.refresh_fcitx()
@@ -1066,10 +1470,14 @@ def main() -> int:
 
     def _stop(_signum: int, _frame: Any) -> None:
         daemon.running = False
+        raise SystemExit(0)
 
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
-    daemon.run()
+    try:
+        daemon.run()
+    except SystemExit:
+        daemon.hypr.close_events()
     return 0
 
 
