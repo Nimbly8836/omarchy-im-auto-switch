@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "id": "leat_lk.im-auto-switch",
+  "name": "IM Auto Switch",
+  "version": "1.0.0",
+  "author": "leat_lk",
+  "license": "MIT",
+  "description": "Automatically switches Fcitx5 to English in vim, yazi, password prompts, and configured apps, restoring Chinese on leave",
+  "kinds": [
+    "service",
+    "bar-widget"
+  ],
+  "keepLoaded": true,
+  "entryPoints": {
+    "service": "Service.qml",
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "IM Auto Switch",
+    "description": "Auto-switch Chinese/English input method by app, terminal process, and password prompts",
+    "category": "Tools",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

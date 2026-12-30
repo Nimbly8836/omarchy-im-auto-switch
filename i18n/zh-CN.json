@@ -1,0 +1,42 @@
+{
+  "title": "输入法自动切换",
+  "status.english": "英文",
+  "status.chinese": "中文",
+  "status.paused": "已暂停",
+  "status.autoOn": "自动",
+  "status.autoOff": "关闭",
+  "status.locked": "已自动切英文",
+  "status.following": "跟随手动切换",
+  "status.willRestore": "离开后自动恢复原输入法",
+  "status.noFcitx": "Fcitx5 未运行",
+  "bar.labelEn": "EN",
+  "bar.labelZh": "中",
+  "tooltip.base": "输入法：%1 · 自动切换：%2",
+  "tooltip.withRule": "输入法：%1 · 自动切换：%2（%3）",
+  "tooltip.hint": "左键控制面板 · 右键切换中英 · 中键暂停自动",
+  "action.switchIm": "切换",
+  "action.addProcess": "对 %1 强制英文",
+  "action.removeProcess": "移除 %1 规则",
+  "action.addApp": "对 %1 强制英文",
+  "action.removeApp": "移除 %1 规则",
+  "action.resetDefaults": "重置规则",
+  "field.window": "当前窗口",
+  "field.process": "终端进程",
+  "field.rule": "命中规则",
+  "field.none": "无",
+  "rule.process": "进程：%1",
+  "rule.passwordPrompt": "终端密码输入",
+  "rule.class": "应用：%1",
+  "rule.title": "标题：%1",
+  "rule.layer": "安全弹窗：%1",
+  "rule.sessionLock": "锁屏界面",
+  "setting.restoreOnLeave": "离开后自动恢复中文",
+  "setting.passwordPrompt": "终端密码提示自动切英文",
+  "summary.processes": {
+    "other": "%1 个进程规则"
+  },
+  "summary.apps": {
+    "other": "%1 个应用规则"
+  },
+  "summary.counts": "%1 · %2"
+}

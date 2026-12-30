@@ -1,0 +1,42 @@
+{
+  "title": "輸入法自動切換",
+  "status.english": "英文",
+  "status.chinese": "中文",
+  "status.paused": "已暫停",
+  "status.autoOn": "自動",
+  "status.autoOff": "關閉",
+  "status.locked": "已自動切英文",
+  "status.following": "跟隨手動切換",
+  "status.willRestore": "離開後自動恢復原輸入法",
+  "status.noFcitx": "Fcitx5 未執行",
+  "bar.labelEn": "EN",
+  "bar.labelZh": "中",
+  "tooltip.base": "輸入法：%1 · 自動切換：%2",
+  "tooltip.withRule": "輸入法：%1 · 自動切換：%2（%3）",
+  "tooltip.hint": "左鍵控制面板 · 右鍵切換中英 · 中鍵暫停自動",
+  "action.switchIm": "切換",
+  "action.addProcess": "對 %1 強制英文",
+  "action.removeProcess": "移除 %1 規則",
+  "action.addApp": "對 %1 強制英文",
+  "action.removeApp": "移除 %1 規則",
+  "action.resetDefaults": "重設規則",
+  "field.window": "目前視窗",
+  "field.process": "終端機行程",
+  "field.rule": "命中規則",
+  "field.none": "無",
+  "rule.process": "行程：%1",
+  "rule.passwordPrompt": "終端機密碼輸入",
+  "rule.class": "應用程式：%1",
+  "rule.title": "標題：%1",
+  "rule.layer": "安全彈窗：%1",
+  "rule.sessionLock": "鎖定畫面",
+  "setting.restoreOnLeave": "離開後自動恢復中文",
+  "setting.passwordPrompt": "終端機密碼提示自動切英文",
+  "summary.processes": {
+    "other": "%1 個行程規則"
+  },
+  "summary.apps": {
+    "other": "%1 個應用規則"
+  },
+  "summary.counts": "%1 · %2"
+}
