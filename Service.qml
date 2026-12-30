@@ -28,10 +28,12 @@ Item {
   property string windowTitle: ""
   property bool isTerminal: false
   property string terminalProcess: ""
+  property string terminalContext: ""
   property bool passwordPrompt: false
   property bool ruleActive: false
   property string ruleType: ""
   property string ruleDetail: ""
+  property string lastSwitchReason: ""
   property bool willRestore: false
   property var englishProcesses: []
   property var englishClasses: []
@@ -98,10 +100,12 @@ Item {
     root.windowTitle = SafeText.cleanPlainText(data.windowTitle || "", 80)
     root.isTerminal = !!data.isTerminal
     root.terminalProcess = SafeText.cleanPlainText(data.terminalProcess || "", 48)
+    root.terminalContext = SafeText.cleanPlainText(data.terminalContext || "", 96)
     root.passwordPrompt = !!data.passwordPrompt
     root.ruleActive = !!data.ruleActive
     root.ruleType = SafeText.cleanPlainText(data.ruleType || "", 32)
     root.ruleDetail = SafeText.cleanPlainText(data.ruleDetail || "", 48)
+    root.lastSwitchReason = SafeText.cleanPlainText(data.lastSwitchReason || "", 64)
     root.willRestore = !!data.willRestore
     root.englishProcesses = Array.isArray(data.englishProcesses) ? data.englishProcesses : []
     root.englishClasses = Array.isArray(data.englishClasses) ? data.englishClasses : []
@@ -254,7 +258,10 @@ Item {
         ruleDetail: root.ruleDetail,
         windowClass: root.windowClass,
         terminalProcess: root.terminalProcess,
-        passwordPrompt: root.passwordPrompt
+        terminalContext: root.terminalContext,
+        passwordPrompt: root.passwordPrompt,
+        isolateTerminalTabs: root.isolateTerminalTabs,
+        lastSwitchReason: root.lastSwitchReason
       })
     }
   }

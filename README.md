@@ -15,13 +15,12 @@ An [Omarchy](https://omarchy.org) shell plugin (`leat_lk.im-auto-switch`) that a
     - The popup lists all input methods for **one-click direct switching** (`fcitx5-remote -s <im>`).
     - Click the **pin icon** on any input method to lock it as your default switch/restore target (`preferredIm` / `englishIm`), or leave unpinned to automatically follow & restore whichever IM you used last.
     - Restoring switches directly to the target IM without flashing Fcitx5's default IM first.
-- **Per-Tab / Per-Pane Terminal Isolation / Kitty 标签页与分屏独立输入法**
-  - Because Kitty tabs/splits and tmux panes share a single Wayland surface & Fcitx5 input context, the plugin tracks each tab/pane ID (`kitty:<osw>:<tab>:<win>`, `tmux:<pane>`) independently: switching from a Chinese tab to a new or English tab switches to English immediately without leaking Chinese, and switching back restores that exact tab's IM (`pinyin` / `rime` / etc.).
-  - Uses persistent `Gio` D-Bus calls (~0.14 ms, with `fcitx5-remote` fallback) and 80 ms Kitty polling + instant `windowtitlev2` event reaction.
-- **Accurate Terminal Process Detection / 精准终端前台进程识别**
-  - Queries Kitty's remote-control UNIX socket for the exact active tab & split pane, with automatic `/proc` process-tree and `tmux` fallbacks for other terminals (`foot`, `alacritty`, `ghostty`, `wezterm`, `konsole`, etc.).
-- **Terminal Password Prompt Detection / 终端密码输入自动切英文**
-  - Detects cooked no-echo prompts (`ICANON && !ECHO`) via `termios` (`sudo`, `su`, `ssh`, `passwd`, `gpg`, `read -s`), without false positives on full-screen raw-mode TUIs.
+- **Per-Tab / Per-Pane Terminal Isolation / Kitty、Herdr 与 tmux 独立输入法**
+  - Tracks active tabs/panes across Kitty (`kitty:<osw>:<tab>:<win>`), **Herdr** (direct local `~/.config/herdr/herdr.sock` `pane.process_info` in ~0.6 ms plus remote `herdr --remote` tab tracking), and `tmux` (`tmux:<pane>`): switching from a Chinese tab to a new or English tab switches to English immediately without leaking Chinese, and switching back restores that exact tab's IM (`pinyin` / `rime` / etc.).
+  - Uses persistent `Gio` D-Bus calls (~0.14 ms, with `fcitx5-remote` fallback) and 80 ms Kitty/Herdr polling + instant `windowtitlev2` event reaction.
+- **Accurate Terminal Process & Password Prompt Detection / 精准进程与本地/远程密码提示识别**
+  - Detects foreground processes inside Kitty, Herdr panes, `tmux` panes, and `/proc` terminal trees.
+  - Detects local password prompts via `termios` (`ICANON && !ECHO`) on the real pane PTY (`sudo`, `su`, `ssh`, `passwd`, `gpg`, `read -s`) without false positives on raw-mode TUIs, and detects remote CLI password prompts inside remote `herdr` / `ssh` sessions via a strictly anchored bottom-line prompt check.
 - **Per-Window & Modal Restore / 离开后自动恢复**
   - Remembers your active input method per window or overlay and restores it automatically when leaving the matched rule.
 - **Top-Bar Widget & Quick Popup / 状态栏图标与快捷面板**

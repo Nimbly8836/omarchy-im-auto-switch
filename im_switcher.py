@@ -2,16 +2,19 @@
 """Lightweight Hyprland + Fcitx5 auto-switcher daemon for leat_lk.im-auto-switch.
 
 Uses Hyprland's native UNIX sockets (0% CPU when outside terminals), Kitty's
-remote-control socket for exact active tab/pane process & context ID detection,
-/proc + tmux fallback for other terminals, termios ICANON && !ECHO detection
-for terminal password prompts, per-tab/pane IM isolation inside shared terminal
-windows, and direct Fcitx5 D-Bus control (with fcitx5-remote fallback).
+remote-control socket and Herdr's local socket API for exact active tab/pane
+process & context ID detection, /proc + tmux fallback for other terminals,
+termios ICANON && !ECHO detection for local password prompts (plus strict
+prompt-line detection for remote herdr/ssh sessions), per-tab/pane IM
+isolation, and direct Fcitx5 D-Bus control (with fcitx5-remote fallback).
 """
 
 from __future__ import annotations
 
+import glob
 import json
 import os
+import re
 import select
 import signal
 import socket
@@ -35,11 +38,13 @@ MAX_TRACKED_CONTEXTS = 200
 MAX_STRING_LEN = 80
 KITTY_POLL_SECONDS = 0.08
 TERMINAL_POLL_SECONDS = 0.15
-FOCUS_SETTLE_SECONDS = 0.04
+FOCUS_SETTLE_SECONDS = 0.05
 
 FCITX_BUS = "org.fcitx.Fcitx5"
 FCITX_PATH = "/controller"
 FCITX_IFACE = "org.fcitx.Fcitx.Controller1"
+
+LOCAL_HOSTNAME = (socket.gethostname() or "").strip().lower()
 
 TERMINAL_CLASSES = {
     "kitty",
@@ -64,6 +69,35 @@ TERMINAL_CLASSES = {
     "rio",
 }
 
+# Browsers and general content viewers whose page titles frequently contain
+# technical terms like "polkit" or "pinentry" — exclude from title rules.
+TITLE_RULE_EXCLUDED_CLASSES = {
+    "chromium",
+    "google-chrome",
+    "chrome",
+    "firefox",
+    "firefox-esr",
+    "librewolf",
+    "zen",
+    "zen-browser",
+    "brave-browser",
+    "vivaldi-stable",
+    "microsoft-edge",
+    "epiphany",
+    "org.gnome.epiphany",
+    "code",
+    "code-oss",
+    "cursor",
+    "windsurf",
+    "zed",
+    "dev.zed.zed",
+    "obsidian",
+    "slack",
+    "discord",
+    "telegram-desktop",
+    "org.telegram.desktop",
+}
+
 SHELL_NAMES = {
     "bash",
     "zsh",
@@ -79,6 +113,37 @@ SHELL_NAMES = {
     "xonsh",
     "login",
 }
+
+REMOTE_SESSION_PROCS = {
+    "ssh",
+    "mosh",
+    "mosh-client",
+    "slogin",
+    "sftp",
+    "scp",
+    "telnet",
+}
+
+# Strictly anchored CLI password prompt matcher used ONLY inside remote
+# terminal sessions (e.g. `herdr --remote` or `ssh`) where local termios
+# cannot inspect the remote PTY's ECHO flag.
+REMOTE_PASSWORD_PROMPT_RE = re.compile(
+    r"^(?:"
+    r"\[sudo\]\s+password\s+for\s+[^:\n]{1,64}"
+    r"|password(?:\s+for\s+[^:\n]{1,64})?"
+    r"|[^\s@:\n]{1,64}@[^\s:\n]{1,128}'s\s+password"
+    r"|(?:enter\s+)?passphrase(?:\s+for\s+(?:key\s+)?[^:\n]{1,128})?"
+    r"|(?:current|new|retype\s+new|old)\s+(?:unix\s+)?password"
+    r"|enter\s+pin(?:\s+for\s+[^:\n]{1,64})?"
+    r"|(?:verification|one-time|2fa)\s+code"
+    r"|(?:\[sudo\]\s*)?(?:[^\s:\n]{1,32}\s+的\s*)?密码"
+    r")\s*[:：]\s*$",
+    re.IGNORECASE,
+)
+
+# Lines belonging to terminal multiplexer status/tab chrome (e.g. herdr/tmux bar)
+# that appear below the active prompt in raw screen dumps.
+CHROME_LINE_RE = re.compile(r"^[\s─━═│┃┌┐└┘├┤┬┴┼╭╮╯╰]+$")
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "enabled": True,
@@ -403,6 +468,17 @@ def is_terminal_window(win: dict[str, Any]) -> bool:
     return wclass in TERMINAL_CLASSES or iclass in TERMINAL_CLASSES
 
 
+def layer_matches_rules(layer_name: str, rules: list[str]) -> bool:
+    ll = (layer_name or "").strip().lower()
+    if not ll:
+        return False
+    for rule in rules:
+        rl = rule.lower()
+        if rl and (ll == rl or ll.startswith(rl)):
+            return True
+    return False
+
+
 def match_rule(
     cfg: dict[str, Any],
     *,
@@ -412,17 +488,16 @@ def match_rule(
     window_title: str,
     terminal_process: str,
     password_prompt: bool,
+    is_terminal: bool = False,
 ) -> tuple[str, str]:
     """Returns (rule_type, rule_detail) or ("", "") if no rule matches."""
     if session_locked:
         return ("session_lock", "session")
 
-    layer_rules = [x.lower() for x in cfg.get("englishLayers", [])]
+    layer_rules = cfg.get("englishLayers", [])
     for layer in sorted(active_layers):
-        ll = layer.lower()
-        for rule in layer_rules:
-            if ll == rule or ll.startswith(rule):
-                return ("layer", clean_str(layer, 48))
+        if layer_matches_rules(layer, layer_rules):
+            return ("layer", clean_str(layer, 48))
 
     if cfg.get("detectPasswordPrompt", True) and password_prompt:
         return ("password_prompt", clean_str(terminal_process or "tty", 48))
@@ -440,8 +515,10 @@ def match_rule(
             if class_l == rl or (rl == "pinentry" and class_l.startswith("pinentry")):
                 return ("class", clean_str(window_class, 48))
 
+    # Avoid hijacking web browsers, editors, chat apps, or terminals whose page
+    # or document titles happen to mention "polkit" / "pinentry" / etc.
     title_l = window_title.strip().lower()
-    if title_l:
+    if title_l and not is_terminal and class_l not in TITLE_RULE_EXCLUDED_CLASSES:
         for rule in cfg.get("englishTitlePatterns", []):
             rl = rule.lower()
             if rl and rl in title_l:
@@ -485,6 +562,42 @@ def is_tty_password_prompt(tty_path: str) -> bool:
                 pass
 
 
+def text_ends_with_password_prompt(screen_text: str, *, skip_chrome: bool = False) -> bool:
+    """Checks whether the active prompt line at the bottom of a remote terminal
+    matches a strict CLI password prompt (e.g. `[sudo] password for user:`)."""
+    if not screen_text:
+        return False
+    lines = [line.strip() for line in screen_text.splitlines() if line.strip()]
+    if not lines:
+        return False
+
+    # Inspect from bottom up, skipping optional bottom multiplexer status/chrome
+    # rows (at most 2 rows) and checking at most 2 candidate prompt lines.
+    checked = 0
+    skipped_chrome = 0
+    for line in reversed(lines[-8:]):
+        if skip_chrome and skipped_chrome < 2:
+            if CHROME_LINE_RE.match(line) or (
+                line.startswith("[") and "] " in line and not line.lower().startswith("[sudo]")
+            ):
+                skipped_chrome += 1
+                continue
+            # Split pane chrome lines often contain vertical box-drawing borders.
+            if "│" in line or "┃" in line:
+                # Extract the rightmost or active segment only if it matches strictly.
+                segments = [seg.strip() for seg in re.split(r"[│┃]", line) if seg.strip()]
+                if any(REMOTE_PASSWORD_PROMPT_RE.match(seg) for seg in segments):
+                    return True
+                skipped_chrome += 1
+                continue
+        if REMOTE_PASSWORD_PROMPT_RE.match(line):
+            return True
+        checked += 1
+        if checked >= 2:
+            break
+    return False
+
+
 def read_proc_stat(pid: int) -> tuple[str, int, int, int, int] | None:
     """Returns (comm, ppid, pgrp, tty_nr, tpgid) for a PID."""
     try:
@@ -507,18 +620,24 @@ def read_proc_stat(pid: int) -> tuple[str, int, int, int, int] | None:
         return None
 
 
-def normalize_proc_name(raw_name: str, pid: int = 0) -> str:
+def read_proc_cmdline(pid: int) -> list[str]:
+    if pid <= 0:
+        return []
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as fh:
+            return [p.decode("utf-8", "replace") for p in fh.read(1024).split(b"\x00") if p]
+    except Exception:
+        return []
+
+
+def normalize_proc_name(raw_name: str, pid: int = 0, argv: list[str] | None = None) -> str:
     name = clean_str(os.path.basename(raw_name.strip().lstrip("-")), 48)
-    if name in ("python", "python3", "node", "ruby", "perl") and pid > 0:
-        try:
-            with open(f"/proc/{pid}/cmdline", "rb") as fh:
-                parts = [p.decode("utf-8", "replace") for p in fh.read(512).split(b"\x00") if p]
-            if len(parts) >= 2 and not parts[1].startswith("-"):
-                script = clean_str(os.path.basename(parts[1]), 48)
-                if script:
-                    return script
-        except Exception:
-            pass
+    if name in ("python", "python3", "node", "ruby", "perl"):
+        parts = argv if argv is not None else read_proc_cmdline(pid)
+        if len(parts) >= 2 and not parts[1].startswith("-"):
+            script = clean_str(os.path.basename(parts[1]), 48)
+            if script:
+                return script
     return name
 
 
@@ -535,17 +654,15 @@ def kitty_socket_path(terminal_pid: int) -> str:
     return ""
 
 
-def query_kitty_active(terminal_pid: int) -> tuple[str, str, str] | None:
-    """Queries Kitty's UNIX remote-control socket for (proc_name, tty_path, context_id)."""
-    sock_path = kitty_socket_path(terminal_pid)
-    if not sock_path:
-        return None
-
+def _kitty_rpc(sock_path: str, cmd: str, payload: dict[str, Any] | None = None) -> Any:
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     sock.settimeout(0.15)
     try:
         sock.connect(sock_path)
-        req = json.dumps({"cmd": "ls", "version": [0, 26, 0]}).encode("utf-8")
+        body: dict[str, Any] = {"cmd": cmd, "version": [0, 26, 0]}
+        if payload is not None:
+            body["payload"] = payload
+        req = json.dumps(body).encode("utf-8")
         sock.sendall(b"\x1bP@kitty-cmd" + req + b"\x1b\\")
         chunks: list[bytes] = []
         total = 0
@@ -566,50 +683,7 @@ def query_kitty_active(terminal_pid: int) -> tuple[str, str, str] | None:
         resp = json.loads(buf[start + len(prefix) : end].decode("utf-8", "replace"))
         if not resp.get("ok"):
             return None
-        data = json.loads(resp.get("data", "[]"))
-        if not isinstance(data, list) or not data:
-            return None
-
-        osw = next((w for w in data if w.get("is_focused")), None) or next(
-            (w for w in data if w.get("is_active")), data[0]
-        )
-        tabs = osw.get("tabs") or []
-        if not tabs:
-            return None
-        tab = next((t for t in tabs if t.get("is_focused")), None) or next(
-            (t for t in tabs if t.get("is_active")), tabs[0]
-        )
-        wins = tab.get("windows") or []
-        if not wins:
-            return None
-        win = next((w for w in wins if w.get("is_focused")), None) or next(
-            (w for w in wins if w.get("is_active")), wins[0]
-        )
-
-        osw_id = osw.get("id", 0)
-        tab_id = tab.get("id", 0)
-        win_id = win.get("id", 0)
-        context_id = f"kitty:{osw_id}:{tab_id}:{win_id}"
-
-        fg_list = win.get("foreground_processes") or []
-        fg_pid = int(win.get("pid") or 0)
-        proc_name = ""
-        if isinstance(fg_list, list) and fg_list:
-            # Prefer the last (deepest) non-empty foreground process entry.
-            fg = fg_list[-1]
-            fg_pid = int(fg.get("pid") or fg_pid)
-            cmdline = fg.get("cmdline") or []
-            if isinstance(cmdline, list) and cmdline:
-                proc_name = normalize_proc_name(str(cmdline[0]), fg_pid)
-
-        tty_path = ""
-        if fg_pid > 0:
-            st = read_proc_stat(fg_pid)
-            if st:
-                if not proc_name:
-                    proc_name = normalize_proc_name(st[0], fg_pid)
-                tty_path = tty_path_from_nr(st[3])
-        return (proc_name, tty_path, context_id)
+        return resp.get("data")
     except Exception:
         return None
     finally:
@@ -619,10 +693,208 @@ def query_kitty_active(terminal_pid: int) -> tuple[str, str, str] | None:
             pass
 
 
-def query_proc_tree_active(terminal_pid: int) -> tuple[str, str, str]:
-    """Walks /proc children of terminal_pid to find (proc_name, tty_path, context_id)."""
+def query_kitty_active(terminal_pid: int) -> tuple[str, str, str, int, list[str], str] | None:
+    """Queries Kitty's UNIX socket for (proc_name, tty_path, context_id, fg_pid, argv, win_title)."""
+    sock_path = kitty_socket_path(terminal_pid)
+    if not sock_path:
+        return None
+    raw_data = _kitty_rpc(sock_path, "ls")
+    if not isinstance(raw_data, str):
+        return None
+    try:
+        data = json.loads(raw_data)
+    except Exception:
+        return None
+    if not isinstance(data, list) or not data:
+        return None
+
+    osw = next((w for w in data if w.get("is_focused")), None) or next(
+        (w for w in data if w.get("is_active")), data[0]
+    )
+    tabs = osw.get("tabs") or []
+    if not tabs:
+        return None
+    tab = next((t for t in tabs if t.get("is_focused")), None) or next(
+        (t for t in tabs if t.get("is_active")), tabs[0]
+    )
+    wins = tab.get("windows") or []
+    if not wins:
+        return None
+    win = next((w for w in wins if w.get("is_focused")), None) or next(
+        (w for w in wins if w.get("is_active")), wins[0]
+    )
+
+    osw_id = osw.get("id", 0)
+    tab_id = tab.get("id", 0)
+    win_id = win.get("id", 0)
+    context_id = f"kitty:{osw_id}:{tab_id}:{win_id}"
+    win_title = clean_str(win.get("title") or tab.get("title") or "", 80)
+
+    fg_list = win.get("foreground_processes") or []
+    fg_pid = int(win.get("pid") or 0)
+    proc_name = ""
+    argv: list[str] = []
+    if isinstance(fg_list, list) and fg_list:
+        fg = fg_list[-1]
+        fg_pid = int(fg.get("pid") or fg_pid)
+        cmdline = fg.get("cmdline") or []
+        if isinstance(cmdline, list) and cmdline:
+            argv = [str(x) for x in cmdline]
+            proc_name = normalize_proc_name(argv[0], fg_pid, argv)
+
+    tty_path = ""
+    if fg_pid > 0:
+        st = read_proc_stat(fg_pid)
+        if st:
+            if not proc_name:
+                proc_name = normalize_proc_name(st[0], fg_pid)
+            tty_path = tty_path_from_nr(st[3])
+    return (proc_name, tty_path, context_id, fg_pid, argv, win_title)
+
+
+def query_kitty_screen_text(terminal_pid: int) -> str:
+    sock_path = kitty_socket_path(terminal_pid)
+    if not sock_path:
+        return ""
+    data = _kitty_rpc(sock_path, "get-text", {"extent": "screen", "ansi": False})
+    return data if isinstance(data, str) else ""
+
+
+def herdr_socket_path() -> str:
+    cfg_path = os.environ.get("HERDR_CONFIG_PATH", "").strip()
+    if cfg_path:
+        candidate = os.path.join(os.path.dirname(os.path.expanduser(cfg_path)), "herdr.sock")
+        if os.path.exists(candidate):
+            return candidate
+    candidate = os.path.expanduser("~/.config/herdr/herdr.sock")
+    return candidate if os.path.exists(candidate) else ""
+
+
+def _herdr_rpc(sock_path: str, method: str, params: dict[str, Any], timeout: float = 0.15) -> Any:
+    if not sock_path or not os.path.exists(sock_path):
+        return None
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(timeout)
+    try:
+        sock.connect(sock_path)
+        req = json.dumps({"id": "im", "method": method, "params": params}) + "\n"
+        sock.sendall(req.encode("utf-8"))
+        chunks: list[bytes] = []
+        total = 0
+        while total < 262144:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if b"\n" in chunk:
+                break
+        if not chunks:
+            return None
+        first_line = b"".join(chunks).decode("utf-8", "replace").splitlines()[0]
+        resp = json.loads(first_line)
+        if not isinstance(resp, dict) or "error" in resp:
+            return None
+        return resp.get("result")
+    except Exception:
+        return None
+    finally:
+        try:
+            sock.close()
+        except Exception:
+            pass
+
+
+def is_remote_herdr_client(argv: list[str], win_title: str) -> bool:
+    for arg in argv[1:]:
+        if arg in ("--remote", "--machine") or arg.startswith(("--remote=", "--machine=")):
+            return True
+    # Herdr prefixes the terminal title with `<hostname>: [<idx>] <workspace>`.
+    if ": [" in win_title and LOCAL_HOSTNAME:
+        host_prefix = win_title.split(": [", 1)[0].strip().lower()
+        if host_prefix and host_prefix != LOCAL_HOSTNAME:
+            return True
+    return False
+
+
+def query_herdr_active(
+    fg_pid: int, argv: list[str], win_title: str
+) -> tuple[str, str, str, bool, str, str] | None:
+    """Queries Herdr's UNIX socket API for the active pane.
+
+    Returns (proc_name, tty_path, context_id, is_remote, herdr_sock, pane_id)
+    or None if Herdr API is unavailable.
+    """
+    remote = is_remote_herdr_client(argv, win_title)
+    sock_candidates: list[str] = []
+    if remote and fg_pid > 0:
+        sock_candidates.extend(sorted(glob.glob(f"/tmp/herdr-remote-{fg_pid}-*.sock")))
+    elif not remote:
+        local_sock = herdr_socket_path()
+        if local_sock:
+            sock_candidates.append(local_sock)
+
+    for sock_path in sock_candidates:
+        result = _herdr_rpc(sock_path, "pane.process_info", {})
+        if not isinstance(result, dict):
+            continue
+        pinfo = result.get("process_info")
+        if not isinstance(pinfo, dict):
+            continue
+        pane_id = clean_str(pinfo.get("pane_id") or "", 32)
+        shell_pid = int(pinfo.get("shell_pid") or 0)
+        fg_list = pinfo.get("foreground_processes") or []
+
+        proc_name = ""
+        target_pid = shell_pid
+        if isinstance(fg_list, list) and fg_list:
+            fg = fg_list[-1]
+            if isinstance(fg, dict):
+                target_pid = int(fg.get("pid") or shell_pid)
+                fg_argv = fg.get("argv") if isinstance(fg.get("argv"), list) else None
+                raw_name = str(fg.get("name") or (fg_argv[0] if fg_argv else ""))
+                proc_name = normalize_proc_name(
+                    raw_name,
+                    0 if remote else target_pid,
+                    [str(x) for x in fg_argv] if fg_argv else None,
+                )
+
+        tty_path = ""
+        if not remote and target_pid > 0:
+            st = read_proc_stat(target_pid)
+            if st is None and shell_pid > 0 and shell_pid != target_pid:
+                st = read_proc_stat(shell_pid)
+            if st is not None:
+                if not proc_name:
+                    proc_name = normalize_proc_name(st[0], target_pid)
+                tty_path = tty_path_from_nr(st[3])
+
+        ctx_prefix = "herdr-remote" if remote else "herdr"
+        ctx_id = f"{ctx_prefix}:{pane_id}" if pane_id else ""
+        return (proc_name, tty_path, ctx_id, remote, sock_path, pane_id)
+
+    return None
+
+
+def query_herdr_pane_text(sock_path: str, pane_id: str) -> str:
+    if not sock_path or not pane_id:
+        return ""
+    res = _herdr_rpc(
+        sock_path,
+        "pane.read",
+        {"pane_id": pane_id, "source": "visible", "lines": 6},
+    )
+    if isinstance(res, dict):
+        read_obj = res.get("read")
+        if isinstance(read_obj, dict) and isinstance(read_obj.get("text"), str):
+            return read_obj["text"]
+    return ""
+
+
+def query_proc_tree_active(terminal_pid: int) -> tuple[str, str, str, int]:
+    """Walks /proc children of terminal_pid to find (proc_name, tty_path, context_id, fg_pid)."""
     if terminal_pid <= 0:
-        return ("", "", "")
+        return ("", "", "", 0)
     children: dict[int, list[int]] = {}
     procs: dict[int, tuple[str, int, int, int, int]] = {}
     try:
@@ -636,9 +908,9 @@ def query_proc_tree_active(terminal_pid: int) -> tuple[str, str, str]:
             procs[pid] = st
             children.setdefault(st[1], []).append(pid)
     except Exception:
-        return ("", "", "")
+        return ("", "", "", 0)
 
-    candidates: list[tuple[int, int, int, str, str]] = []
+    candidates: list[tuple[int, int, int, str, str, int]] = []
 
     def walk(pid: int, depth: int) -> None:
         st = procs.get(pid)
@@ -650,17 +922,17 @@ def query_proc_tree_active(terminal_pid: int) -> tuple[str, str, str]:
             is_fg = 1 if (tpgid > 0 and pgrp == tpgid) else 0
             name = normalize_proc_name(comm, pid)
             not_shell = 0 if name.lower() in SHELL_NAMES else 1
-            candidates.append((is_fg, not_shell, depth, name, tty_path))
+            candidates.append((is_fg, not_shell, depth, name, tty_path, pid))
         for child in children.get(pid, ()):
             walk(child, depth + 1)
 
     walk(terminal_pid, 0)
     if not candidates:
-        return ("", "", "")
+        return ("", "", "", 0)
     candidates.sort(key=lambda item: (item[0], item[1], item[2]))
     best = candidates[-1]
     ctx = f"tty:{best[4]}" if best[4] else ""
-    return (best[3], best[4], ctx)
+    return (best[3], best[4], ctx, best[5])
 
 
 def query_tmux_active() -> tuple[str, str, str] | None:
@@ -686,13 +958,51 @@ def query_tmux_active() -> tuple[str, str, str] | None:
         return None
 
 
-def inspect_terminal(terminal_pid: int) -> tuple[str, bool, str, bool]:
+def inspect_terminal(
+    terminal_pid: int,
+    *,
+    window_title: str = "",
+    detect_password_prompt: bool = True,
+) -> tuple[str, bool, str, bool]:
     """Returns (foreground_process_name, is_password_prompt, context_id, is_kitty)."""
-    detected = query_kitty_active(terminal_pid)
-    is_kitty = detected is not None
-    if detected is None:
-        detected = query_proc_tree_active(terminal_pid)
-    proc_name, tty_path, context_id = detected
+    kitty_info = query_kitty_active(terminal_pid)
+    is_kitty = kitty_info is not None
+    fg_pid = 0
+    fg_argv: list[str] = []
+    effective_title = window_title
+
+    if kitty_info is not None:
+        proc_name, tty_path, context_id, fg_pid, fg_argv, kitty_title = kitty_info
+        if kitty_title:
+            effective_title = kitty_title
+    else:
+        proc_name, tty_path, context_id, fg_pid = query_proc_tree_active(terminal_pid)
+        if fg_pid > 0:
+            fg_argv = read_proc_cmdline(fg_pid)
+
+    is_remote = False
+    herdr_sock = ""
+    herdr_pane_id = ""
+
+    if proc_name.lower() == "herdr":
+        herdr_info = query_herdr_active(fg_pid, fg_argv, effective_title)
+        if herdr_info is not None:
+            h_proc, h_tty, h_ctx, h_remote, herdr_sock, herdr_pane_id = herdr_info
+            if h_proc:
+                proc_name = h_proc
+            tty_path = h_tty
+            if h_ctx:
+                context_id = f"{context_id}|{h_ctx}" if context_id else h_ctx
+            is_remote = h_remote
+        elif is_remote_herdr_client(fg_argv, effective_title):
+            is_remote = True
+            # Remote herdr without local API access: distinguish tabs via title.
+            if effective_title:
+                context_id = (
+                    f"{context_id}|herdr-remote:{clean_str(effective_title, 48)}"
+                    if context_id
+                    else f"herdr-remote:{clean_str(effective_title, 48)}"
+                )
 
     if proc_name.lower() == "tmux" or proc_name.lower().startswith("tmux:"):
         tmux_info = query_tmux_active()
@@ -703,8 +1013,25 @@ def inspect_terminal(terminal_pid: int) -> tuple[str, bool, str, bool]:
             if tmux_ctx:
                 context_id = f"{context_id}|{tmux_ctx}" if context_id else tmux_ctx
 
-    is_pw = is_tty_password_prompt(tty_path) if tty_path else False
-    return (clean_str(proc_name, 48), is_pw, clean_str(context_id, 64), is_kitty)
+    if proc_name.lower() in REMOTE_SESSION_PROCS:
+        is_remote = True
+
+    is_pw = is_tty_password_prompt(tty_path) if (detect_password_prompt and tty_path) else False
+
+    # For remote terminal sessions (`herdr --remote`, `ssh`, etc.) where local
+    # termios cannot observe the remote PTY's ECHO flag, check whether the
+    # active bottom prompt line matches a strict CLI password prompt.
+    if detect_password_prompt and not is_pw and is_remote:
+        if herdr_sock and herdr_pane_id:
+            pane_text = query_herdr_pane_text(herdr_sock, herdr_pane_id)
+            if text_ends_with_password_prompt(pane_text, skip_chrome=False):
+                is_pw = True
+        elif is_kitty:
+            screen_text = query_kitty_screen_text(terminal_pid)
+            if text_ends_with_password_prompt(screen_text, skip_chrome=True):
+                is_pw = True
+
+    return (clean_str(proc_name, 48), is_pw, clean_str(context_id, 96), is_kitty)
 
 
 class HyprlandClient:
@@ -943,7 +1270,6 @@ class FcitxController:
         except Exception:
             pass
 
-        # Fallback: parse Fcitx5 profile directly if D-Bus info failed.
         try:
             profile_path = default_fcitx_profile_path()
             if os.path.isfile(profile_path) and os.path.getsize(profile_path) <= MAX_CONFIG_BYTES:
@@ -1063,9 +1389,10 @@ class AutoSwitchDaemon:
         self.matched_rule_type = ""
         self.matched_rule_detail = ""
         self.active_rule_key = ""
+        self.last_switch_reason = ""
 
         # Track the last active OS window & terminal tab/pane context so switches
-        # between Kitty tabs or tmux panes inside the same OS window isolate IMs.
+        # between Kitty/Herdr tabs or tmux panes inside the same OS window isolate IMs.
         self.last_window_addr = ""
         self.last_context_key = ""
 
@@ -1073,7 +1400,7 @@ class AutoSwitchDaemon:
         # saved non-English IM to restore when an English rule clears.
         self.restore_per_context: dict[str, str] = {}
         # Map context_key -> per-tab/pane user IM state (e.g. "pinyin", "rime",
-        # or "keyboard-us") for Kitty tabs / tmux panes sharing one Fcitx5 IC.
+        # or "keyboard-us") for Kitty/Herdr tabs & tmux panes sharing one Fcitx5 IC.
         self.pane_im_state: dict[str, str] = {}
         # Modal/overlay restore (for polkit/lock overlays).
         self.modal_restore_im = ""
@@ -1110,15 +1437,7 @@ class AutoSwitchDaemon:
         return ""
 
     def resolve_active_im(self, saved_im: str = "") -> str:
-        """Determines which non-English IM to switch to or restore.
-
-        Priority:
-        1. User-pinned `preferredIm` (if valid in the current Fcitx5 group)
-        2. Per-context / modal `saved_im` captured before entering a rule
-        3. Last observed non-English IM (`last_non_english_im`)
-        4. Current Fcitx5 group's `DefaultIM` (if non-English)
-        5. First non-English IM in the current Fcitx5 group
-        """
+        """Determines which non-English IM to switch to or restore."""
         pinned = clean_im_id(self.cfg.get("preferredIm", ""))
         if pinned and not is_direct_english_im(pinned) and self._is_known_or_unlisted(pinned):
             return pinned
@@ -1197,10 +1516,12 @@ class AutoSwitchDaemon:
             "windowTitle": self.window_title,
             "isTerminal": self.is_terminal,
             "terminalProcess": self.terminal_process,
+            "terminalContext": self.terminal_context_id,
             "passwordPrompt": self.password_prompt,
             "ruleActive": bool(self.cfg["enabled"] and self.matched_rule_type),
             "ruleType": self.matched_rule_type if self.cfg["enabled"] else "",
             "ruleDetail": self.matched_rule_detail if self.cfg["enabled"] else "",
+            "lastSwitchReason": self.last_switch_reason,
             "willRestore": will_restore,
             "englishProcesses": self.cfg["englishProcesses"],
             "englishClasses": self.cfg["englishClasses"],
@@ -1246,7 +1567,11 @@ class AutoSwitchDaemon:
 
     def refresh_terminal_state(self) -> None:
         if self.is_terminal and self.window_pid > 0:
-            proc, is_pw, ctx_id, is_kitty = inspect_terminal(self.window_pid)
+            proc, is_pw, ctx_id, is_kitty = inspect_terminal(
+                self.window_pid,
+                window_title=self.window_title,
+                detect_password_prompt=bool(self.cfg.get("detectPasswordPrompt", True)),
+            )
             self.terminal_process = proc
             self.password_prompt = is_pw
             self.terminal_context_id = ctx_id
@@ -1266,6 +1591,7 @@ class AutoSwitchDaemon:
             window_title=self.window_title,
             terminal_process=self.terminal_process,
             password_prompt=self.password_prompt,
+            is_terminal=self.is_terminal,
         )
         self.matched_rule_type = rule_type
         self.matched_rule_detail = rule_detail
@@ -1304,8 +1630,8 @@ class AutoSwitchDaemon:
         )
 
         if same_window_tab_switch:
-            # Kitty tabs / tmux panes share a single Fcitx5 input context inside
-            # the OS window, so Fcitx5 still holds `prev_ctx`'s live IM right now.
+            # Kitty/Herdr tabs & tmux panes share a single Fcitx5 input context
+            # inside the OS window, so Fcitx5 still holds `prev_ctx`'s live IM now.
             self.refresh_fcitx(record_pane=False)
             if (
                 not prev_rule_key
@@ -1321,25 +1647,23 @@ class AutoSwitchDaemon:
 
             if self.fcitx_available and self.fcitx_state in (1, 2):
                 if new_key:
-                    # Target tab/pane is currently in an English-only rule (e.g. nvim).
-                    # Keep its own saved pre-rule IM intact; switch Fcitx5 to English.
                     if not is_direct_english_im(self.current_im):
                         self.fcitx.set_english(self.resolve_english_im())
+                        self.last_switch_reason = f"tab_rule:{rule_type}:{rule_detail}"
                         self.refresh_fcitx(record_pane=False)
                 else:
-                    # Target tab/pane is NOT in a rule: restore its own saved IM
-                    # (defaulting to English for a freshly opened tab/pane so the
-                    # previous tab's Chinese never leaks into it).
                     desired_im = self.pane_im_state.get(ctx_key, "")
                     if not desired_im and ctx_key in self.restore_per_context:
                         desired_im = self.restore_per_context.pop(ctx_key)
                     if desired_im and not is_direct_english_im(desired_im):
                         if self.current_im != desired_im:
                             self.fcitx.restore_im(desired_im)
+                            self.last_switch_reason = f"tab_restore:{desired_im}"
                             self.refresh_fcitx(record_pane=False)
                     else:
                         if not is_direct_english_im(self.current_im):
                             self.fcitx.set_english(self.resolve_english_im())
+                            self.last_switch_reason = "tab_isolate:english"
                             self.refresh_fcitx(record_pane=False)
                         if self.current_im:
                             _lru_set(self.pane_im_state, ctx_key, self.current_im)
@@ -1369,15 +1693,18 @@ class AutoSwitchDaemon:
                         if self.is_terminal and self.terminal_context_id:
                             _lru_set(self.pane_im_state, ctx_key, self.current_im)
                     self.fcitx.set_english(self.resolve_english_im())
+                    self.last_switch_reason = f"rule:{rule_type}:{rule_detail}"
                     self.refresh_fcitx(record_pane=False)
             else:
-                # Left a rule context (or focused a non-rule window).
+                # Left a rule context: ONLY restore if closing a modal overlay OR
+                # leaving a rule inside the SAME context (e.g. quitting vim/sudo),
+                # never hijack an unrelated OS window focus change.
                 if self.cfg.get("restoreOnLeave", True) and self.fcitx_available:
                     saved_im = ""
                     if prev_rule_key.startswith(("layer:", "session_lock:")) and self.modal_restore_im:
                         saved_im = self.modal_restore_im
                         self.modal_restore_im = ""
-                    elif ctx_key and ctx_key in self.restore_per_context:
+                    elif ctx_key and ctx_key == prev_ctx and ctx_key in self.restore_per_context:
                         saved_im = self.restore_per_context.pop(ctx_key)
 
                     if (
@@ -1387,16 +1714,21 @@ class AutoSwitchDaemon:
                     ):
                         target_im = self.resolve_active_im(saved_im)
                         self.fcitx.restore_im(target_im)
+                        self.last_switch_reason = f"restore:{target_im}"
                         self.refresh_fcitx(record_pane=True)
-        elif (
-            not new_key
-            and self.is_terminal
-            and self.terminal_context_id
-            and self.fcitx_available
-            and self.fcitx_state in (1, 2)
-            and self.current_im
-        ):
-            _lru_set(self.pane_im_state, ctx_key, self.current_im)
+        elif not new_key:
+            # Clear stale restore state if we returned to a non-rule context
+            # whose rule already ended while unfocused, so it won't fire later.
+            if ctx_key and ctx_key != prev_ctx:
+                self.restore_per_context.pop(ctx_key, None)
+            if (
+                self.is_terminal
+                and self.terminal_context_id
+                and self.fcitx_available
+                and self.fcitx_state in (1, 2)
+                and self.current_im
+            ):
+                _lru_set(self.pane_im_state, ctx_key, self.current_im)
 
         self.emit_state()
 
@@ -1444,12 +1776,15 @@ class AutoSwitchDaemon:
             if self.fcitx_available and not is_direct_english_im(self.current_im):
                 self._record_current_im(self.current_im)
                 self.fcitx.set_english(self.resolve_english_im())
+                self.last_switch_reason = "manual:toggle_english"
             elif self.fcitx_available:
                 target = self.resolve_active_im()
                 if target:
                     self.fcitx.restore_im(target)
+                    self.last_switch_reason = f"manual:toggle:{target}"
                 else:
                     self.fcitx.toggle()
+                    self.last_switch_reason = "manual:toggle"
             else:
                 self.fcitx.toggle()
             self.refresh_fcitx(record_pane=True)
@@ -1465,6 +1800,7 @@ class AutoSwitchDaemon:
                 else:
                     self._record_current_im(target)
                     self.fcitx.restore_im(target)
+                self.last_switch_reason = f"manual:set:{target}"
                 self.refresh_fcitx(record_pane=True)
                 ctx_key = self.current_context_key()
                 if not self.active_rule_key and ctx_key:
@@ -1486,6 +1822,7 @@ class AutoSwitchDaemon:
                 else:
                     self._record_current_im(next_im)
                     self.fcitx.restore_im(next_im)
+                self.last_switch_reason = f"manual:cycle:{next_im}"
                 self.refresh_fcitx(record_pane=True)
                 ctx_key = self.current_context_key()
                 if not self.active_rule_key and ctx_key:
@@ -1554,13 +1891,19 @@ class AutoSwitchDaemon:
             self.session_locked = bool(msg.get("value"))
             self.evaluate_and_apply(allow_switch=True)
         elif cmd == "im_state_hint":
+            # `Commons.InputMethodState` polls Fcitx5 every 500ms, so its hint
+            # can lag behind fast tab/window switches. Verify directly against
+            # live Fcitx5 instead of blindly overwriting `pane_im_state`.
             hinted = clean_im_id(msg.get("current") or "")
             if hinted:
-                self.fcitx_available = True
-                self.current_im = hinted
-                self.fcitx_state = 1 if is_direct_english_im(hinted) else 2
-                self._record_current_im(hinted, record_pane=True)
-                if not self._im_entry(hinted):
+                if self.pending_settle_at == 0.0:
+                    self.refresh_fcitx(record_pane=False)
+                if not self.fcitx_available:
+                    self.fcitx_available = True
+                    self.current_im = hinted
+                    self.fcitx_state = 1 if is_direct_english_im(hinted) else 2
+                    self._record_current_im(hinted, record_pane=False)
+                if not self._im_entry(self.current_im or hinted):
                     self.refresh_ims()
                 self.emit_state()
         elif cmd == "refresh":
@@ -1643,7 +1986,8 @@ class AutoSwitchDaemon:
                 events = self.hypr.read_events()
                 window_changed = False
                 title_changed = False
-                layer_changed = False
+                relevant_layer_changed = False
+                layer_rules = self.cfg.get("englishLayers", [])
                 for ev_name, ev_payload in events:
                     if ev_name in ("activewindowv2", "activewindow", "workspacev2"):
                         window_changed = True
@@ -1651,32 +1995,36 @@ class AutoSwitchDaemon:
                         title_changed = True
                     elif ev_name == "openlayer":
                         ns = ev_payload.strip()
-                        if ns:
+                        if ns and layer_matches_rules(ns, layer_rules):
                             self.active_layers.add(ns)
-                            layer_changed = True
+                            relevant_layer_changed = True
                     elif ev_name == "closelayer":
                         ns = ev_payload.strip()
-                        if ns:
+                        if ns and (ns in self.active_layers or layer_matches_rules(ns, layer_rules)):
                             self.active_layers.discard(ns)
-                            layer_changed = True
+                            relevant_layer_changed = True
 
                 if window_changed:
                     changed_addr = self.refresh_window()
                     self.refresh_terminal_state()
                     last_term_scan = now
                     if changed_addr:
-                        # Let Fcitx5 process focus-in on the new window before switching.
+                        # Wait briefly for Fcitx5 to settle focus on the new OS window.
                         self.pending_settle_at = now + FOCUS_SETTLE_SECONDS
                         self.evaluate_and_apply(allow_switch=False)
-                    else:
+                    elif self.pending_settle_at == 0.0:
                         self.evaluate_and_apply(allow_switch=True)
                 elif title_changed:
                     self.refresh_window()
                     self.refresh_terminal_state()
                     last_term_scan = now
-                    self.evaluate_and_apply(allow_switch=True)
-                elif layer_changed:
-                    self.evaluate_and_apply(allow_switch=True)
+                    # Never bypass pending focus settle — switching early would
+                    # hit the previous window's Fcitx5 input context!
+                    self.evaluate_and_apply(allow_switch=(self.pending_settle_at == 0.0))
+                elif relevant_layer_changed:
+                    # Resync live layers so a missed closelayer can never stick.
+                    self.active_layers = self.hypr.active_layers()
+                    self.evaluate_and_apply(allow_switch=(self.pending_settle_at == 0.0))
 
             if self.pending_settle_at > 0 and now >= self.pending_settle_at:
                 self.pending_settle_at = 0.0

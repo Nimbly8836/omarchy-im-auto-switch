@@ -109,6 +109,7 @@ def make_multi_im_daemon(
     daemon.matched_rule_type = ""
     daemon.matched_rule_detail = ""
     daemon.active_rule_key = ""
+    daemon.last_switch_reason = ""
     daemon.last_window_addr = "0x1234"
     daemon.last_context_key = f"0x1234|{terminal_context_id}" if terminal_context_id else "0x1234"
     daemon.restore_per_context = {}
@@ -264,12 +265,38 @@ Name=rime
                 cfg,
                 session_locked=False,
                 active_layers=set(),
-                window_class="chromium",
+                window_class="xdg-desktop-portal-gtk",
                 window_title="Authentication Required - System",
                 terminal_process="",
                 password_prompt=False,
             ),
             ("title", "authentication required"),
+        )
+        # Browsers and terminals must NOT trigger englishTitlePatterns on page titles
+        self.assertEqual(
+            im_switcher.match_rule(
+                cfg,
+                session_locked=False,
+                active_layers=set(),
+                window_class="chromium",
+                window_title="Polkit & pinentry docs - Authentication Required",
+                terminal_process="",
+                password_prompt=False,
+            ),
+            ("", ""),
+        )
+        self.assertEqual(
+            im_switcher.match_rule(
+                cfg,
+                session_locked=False,
+                active_layers=set(),
+                window_class="kitty",
+                window_title="editing pinentry config",
+                terminal_process="agy",
+                password_prompt=False,
+                is_terminal=True,
+            ),
+            ("", ""),
         )
         self.assertEqual(
             im_switcher.match_rule(
@@ -458,6 +485,80 @@ Name=rime
             sanitized = im_switcher.load_config(cfg_path)
             self.assertEqual(sanitized["preferredIm"], "")
             self.assertEqual(sanitized["englishIm"], "")
+
+    def test_remote_password_prompt_text_detection(self) -> None:
+        positives = [
+            "leat_lk@remote:~$ sudo pacman -Syu\n[sudo] password for leat_lk: ",
+            "Connecting...\nleat_lk@wg6-macbook's password:",
+            "Enter passphrase for key '/home/leat_lk/.ssh/id_ed25519': ",
+            "[sudo] leat_lk 的密码：",
+            "Password:\n────────────────────────\n[1] bash  [2] agy",
+        ]
+        for sample in positives:
+            self.assertTrue(
+                im_switcher.text_ends_with_password_prompt(sample, skip_chrome=True),
+                f"Expected password prompt match for: {sample!r}",
+            )
+
+        negatives = [
+            "const password = 'secret';\nconsole.log('done')",
+            "I forgot my password: let's reset it soon",
+            "leat_lk@remote:~$ echo hello\nhello\nleat_lk@remote:~$ ",
+            "Check password prompt handling in im_switcher.py:",
+        ]
+        for sample in negatives:
+            self.assertFalse(
+                im_switcher.text_ends_with_password_prompt(sample, skip_chrome=True),
+                f"Unexpected password prompt false positive for: {sample!r}",
+            )
+
+    def test_is_remote_herdr_client_detection(self) -> None:
+        self.assertTrue(im_switcher.is_remote_herdr_client(["herdr", "--remote", "wg6-macbook"], ""))
+        self.assertTrue(im_switcher.is_remote_herdr_client(["herdr", "--machine=prod"], ""))
+        self.assertTrue(
+            im_switcher.is_remote_herdr_client(["herdr"], "other-host-xyz: [1] bash")
+        )
+        if im_switcher.LOCAL_HOSTNAME:
+            self.assertFalse(
+                im_switcher.is_remote_herdr_client(
+                    ["herdr"], f"{im_switcher.LOCAL_HOSTNAME}: [2] kaptu"
+                )
+            )
+
+    def test_stale_im_state_hint_does_not_corrupt_pane_im_state(self) -> None:
+        daemon, fake = make_multi_im_daemon(
+            initial_im="rime",
+            terminal_context_id="kitty:1:1:1|herdr:w1:p1",
+        )
+        daemon.terminal_process = "agy"
+
+        # Switch from herdr pane 1 (rime) -> pane 2 (fresh zsh -> English)
+        daemon.terminal_context_id = "kitty:1:1:1|herdr:w1:p2"
+        daemon.terminal_process = "zsh"
+        daemon.evaluate_and_apply(allow_switch=True)
+        self.assertEqual(fake.current, "keyboard-us")
+        self.assertEqual(daemon.pane_im_state.get("0x1234|kitty:1:1:1|herdr:w1:p2"), "keyboard-us")
+
+        # Simulate a delayed 500ms-old im_state_hint ("rime") arriving after tab switch
+        daemon.handle_command(json.dumps({"cmd": "im_state_hint", "current": "rime"}))
+        # Live Fcitx5 is keyboard-us, so pane 2 must NOT be corrupted to "rime"
+        self.assertEqual(daemon.pane_im_state.get("0x1234|kitty:1:1:1|herdr:w1:p2"), "keyboard-us")
+
+    def test_leaving_rule_for_different_os_window_does_not_hijack_im(self) -> None:
+        daemon, fake = make_multi_im_daemon(initial_im="pinyin", terminal_context_id="kitty:1:1:1")
+        daemon.terminal_process = "nvim"
+        daemon.evaluate_and_apply(allow_switch=True)
+        self.assertEqual(fake.current, "keyboard-us")
+
+        # Switch to a different OS window (browser, already English)
+        daemon.window_addr = "0x9999"
+        daemon.window_class = "chromium"
+        daemon.is_terminal = False
+        daemon.terminal_process = ""
+        daemon.terminal_context_id = ""
+        daemon.evaluate_and_apply(allow_switch=True)
+        # Browser must stay English — must NOT pop Kitty's restore state into Browser!
+        self.assertEqual(fake.current, "keyboard-us")
 
     def test_i18n_catalogs_are_valid_json_and_aligned(self) -> None:
         i18n_dir = os.path.join(PLUGIN_DIR, "i18n")
