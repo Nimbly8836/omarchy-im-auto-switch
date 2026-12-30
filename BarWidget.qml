@@ -47,6 +47,7 @@ BarWidget {
   readonly property bool autoEnabled: imService ? imService.enabled : previewEnabled
   readonly property bool restoreOnLeave: imService ? imService.restoreOnLeave : true
   readonly property bool detectPasswordPrompt: imService ? imService.detectPasswordPrompt : true
+  readonly property bool isolateTerminalTabs: imService ? imService.isolateTerminalTabs : true
   readonly property bool fcitxAvailable: imService ? imService.fcitxAvailable : previewFcitxAvailable
   readonly property bool isChinese: imService ? imService.isChinese : previewChinese
   readonly property string currentIm: imService
@@ -563,6 +564,32 @@ BarWidget {
             checked: root.detectPasswordPrompt
             foreground: Commons.Color.popups.text
             onToggled: if (root.imService) root.imService.toggleDetectPasswordPrompt()
+          }
+        }
+
+        Item {
+          width: parent.width
+          height: Math.max(tabIsoText.implicitHeight, tabIsoToggle.implicitHeight)
+
+          PlainText {
+            id: tabIsoText
+            anchors.left: parent.left
+            anchors.right: tabIsoToggle.left
+            anchors.rightMargin: Style.space(8)
+            anchors.verticalCenter: parent.verticalCenter
+            text: strings.t("setting.isolateTerminalTabs")
+            font.pixelSize: Style.font.bodySmall
+            elide: Text.ElideRight
+          }
+
+          ToggleSwitch {
+            id: tabIsoToggle
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            trackHeight: Style.space(18)
+            checked: root.isolateTerminalTabs
+            foreground: Commons.Color.popups.text
+            onToggled: if (root.imService) root.imService.toggleIsolateTerminalTabs()
           }
         }
       }

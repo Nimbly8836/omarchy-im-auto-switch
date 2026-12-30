@@ -13,6 +13,7 @@ Item {
   property bool enabled: true
   property bool restoreOnLeave: true
   property bool detectPasswordPrompt: true
+  property bool isolateTerminalTabs: true
   property bool fcitxAvailable: true
   property string currentIm: "keyboard-us"
   property string currentImName: ""
@@ -66,6 +67,7 @@ Item {
     root.enabled = !!data.enabled
     root.restoreOnLeave = !!data.restoreOnLeave
     root.detectPasswordPrompt = !!data.detectPasswordPrompt
+    root.isolateTerminalTabs = data.isolateTerminalTabs === undefined ? true : !!data.isolateTerminalTabs
     root.fcitxAvailable = !!data.fcitxAvailable
     root.currentIm = SafeText.cleanPlainText(data.currentIm || "", 48)
     root.currentImName = SafeText.cleanPlainText(data.currentImName || "", 48)
@@ -125,6 +127,12 @@ Item {
     var next = !root.detectPasswordPrompt
     root.detectPasswordPrompt = next
     sendCommand({ cmd: "set_detect_password_prompt", value: next })
+  }
+
+  function toggleIsolateTerminalTabs() {
+    var next = !root.isolateTerminalTabs
+    root.isolateTerminalTabs = next
+    sendCommand({ cmd: "set_isolate_terminal_tabs", value: next })
   }
 
   function toggleIm() {

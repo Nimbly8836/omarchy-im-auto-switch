@@ -39,6 +39,7 @@
   "rule.sessionLock": "鎖定畫面",
   "setting.restoreOnLeave": "離開後自動恢復輸入法",
   "setting.passwordPrompt": "終端機密碼提示自動切英文",
+  "setting.isolateTerminalTabs": "終端機分頁獨立記憶輸入法",
   "summary.processes": {
     "other": "%1 個行程規則"
   },

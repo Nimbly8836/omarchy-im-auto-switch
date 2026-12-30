@@ -39,6 +39,7 @@
   "rule.sessionLock": "锁屏界面",
   "setting.restoreOnLeave": "离开后自动恢复输入法",
   "setting.passwordPrompt": "终端密码提示自动切英文",
+  "setting.isolateTerminalTabs": "终端标签页独立记忆输入法",
   "summary.processes": {
     "other": "%1 个进程规则"
   },

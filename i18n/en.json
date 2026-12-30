@@ -39,6 +39,7 @@
   "rule.sessionLock": "Lock screen",
   "setting.restoreOnLeave": "Restore IM on leave",
   "setting.passwordPrompt": "Terminal password prompt",
+  "setting.isolateTerminalTabs": "Isolate IM per terminal tab",
   "summary.processes": {
     "one": "%1 process",
     "other": "%1 processes"

@@ -16,7 +16,7 @@ import im_switcher  # noqa: E402
 
 
 class FakeFcitxController:
-    """In-memory Fcitx5 controller double for testing multi-IM workflows."""
+    """In-memory Fcitx5 controller double for testing multi-IM & Kitty tab workflows."""
 
     def __init__(self, ims: list[dict[str, object]], default_im: str, initial: str) -> None:
         self.ims = ims
@@ -64,6 +64,7 @@ def make_multi_im_daemon(
     initial_im: str = "rime",
     preferred_im: str = "",
     english_im: str = "",
+    terminal_context_id: str = "kitty:1:1:1",
 ) -> tuple[im_switcher.AutoSwitchDaemon, FakeFcitxController]:
     ims = [
         {"id": "keyboard-us", "name": "English (US)", "label": "EN", "lang": "en", "isEnglish": True},
@@ -75,6 +76,7 @@ def make_multi_im_daemon(
         "enabled": True,
         "restoreOnLeave": True,
         "detectPasswordPrompt": True,
+        "isolateTerminalTabs": True,
         "preferredIm": preferred_im,
         "englishIm": english_im,
         "englishProcesses": list(im_switcher.DEFAULT_CONFIG["englishProcesses"]),
@@ -94,7 +96,9 @@ def make_multi_im_daemon(
     daemon.window_title = ""
     daemon.window_pid = 0
     daemon.is_terminal = True
+    daemon.is_kitty = True
     daemon.terminal_process = "zsh"
+    daemon.terminal_context_id = terminal_context_id
     daemon.password_prompt = False
     daemon.fcitx_available = True
     daemon.fcitx_state = 2 if not im_switcher.is_direct_english_im(initial_im) else 1
@@ -105,7 +109,10 @@ def make_multi_im_daemon(
     daemon.matched_rule_type = ""
     daemon.matched_rule_detail = ""
     daemon.active_rule_key = ""
-    daemon.restore_per_window = {}
+    daemon.last_window_addr = "0x1234"
+    daemon.last_context_key = f"0x1234|{terminal_context_id}" if terminal_context_id else "0x1234"
+    daemon.restore_per_context = {}
+    daemon.pane_im_state = {}
     daemon.modal_restore_im = ""
     daemon.pending_settle_at = 0.0
     daemon._last_emitted_json = ""
@@ -280,17 +287,104 @@ Name=rime
     def test_multi_im_auto_restore_preserves_exact_chinese_im(self) -> None:
         daemon, fake = make_multi_im_daemon(initial_im="rime", preferred_im="")
 
-        # Entering nvim switches from rime -> English and saves rime
+        # Entering nvim inside the same Kitty tab switches from rime -> English and saves rime
         daemon.terminal_process = "nvim"
         daemon.evaluate_and_apply(allow_switch=True)
         self.assertEqual(fake.current, "keyboard-us")
-        self.assertEqual(daemon.restore_per_window.get("0x1234"), "rime")
+        self.assertEqual(daemon.restore_per_context.get("0x1234|kitty:1:1:1"), "rime")
 
         # Leaving nvim restores rime directly (not group default pinyin)
         daemon.terminal_process = "zsh"
         daemon.evaluate_and_apply(allow_switch=True)
         self.assertEqual(fake.current, "rime")
         self.assertEqual(fake.calls[-1], ("restore_im", "rime"))
+
+    def test_kitty_tab_isolation_prevents_chinese_leak_and_restores_on_return(self) -> None:
+        daemon, fake = make_multi_im_daemon(
+            initial_im="rime",
+            preferred_im="",
+            terminal_context_id="kitty:1:1:1",
+        )
+        daemon.terminal_process = "agy"
+
+        # Switch from Tab 1 (agy, rime) -> Tab 2 (fresh zsh tab): must NOT leak Chinese into Tab 2
+        daemon.terminal_context_id = "kitty:1:2:2"
+        daemon.terminal_process = "zsh"
+        daemon.evaluate_and_apply(allow_switch=True)
+        self.assertEqual(fake.current, "keyboard-us")
+        self.assertEqual(daemon.pane_im_state.get("0x1234|kitty:1:1:1"), "rime")
+        self.assertEqual(daemon.pane_im_state.get("0x1234|kitty:1:2:2"), "keyboard-us")
+
+        # Switch back from Tab 2 (zsh, English) -> Tab 1 (agy): must restore Tab 1's rime!
+        daemon.terminal_context_id = "kitty:1:1:1"
+        daemon.terminal_process = "agy"
+        daemon.evaluate_and_apply(allow_switch=True)
+        self.assertEqual(fake.current, "rime")
+
+    def test_kitty_tab_switch_with_rule_tab_does_not_steal_restore_state(self) -> None:
+        daemon, fake = make_multi_im_daemon(
+            initial_im="pinyin",
+            preferred_im="",
+            terminal_context_id="kitty:1:1:1",
+        )
+        daemon.terminal_process = "agy"
+
+        # Tab 1 (agy, pinyin) -> Tab 2 (nvim, rule -> English)
+        daemon.terminal_context_id = "kitty:1:2:2"
+        daemon.terminal_process = "nvim"
+        daemon.evaluate_and_apply(allow_switch=True)
+        self.assertEqual(fake.current, "keyboard-us")
+        self.assertEqual(daemon.pane_im_state.get("0x1234|kitty:1:1:1"), "pinyin")
+
+        # Tab 2 (nvim) -> Tab 3 (fresh zsh): Tab 3 must stay English and NOT steal Tab 1's pinyin!
+        daemon.terminal_context_id = "kitty:1:3:3"
+        daemon.terminal_process = "zsh"
+        daemon.evaluate_and_apply(allow_switch=True)
+        self.assertEqual(fake.current, "keyboard-us")
+
+        # Tab 3 (zsh) -> Tab 1 (agy): Tab 1 must still restore pinyin!
+        daemon.terminal_context_id = "kitty:1:1:1"
+        daemon.terminal_process = "agy"
+        daemon.evaluate_and_apply(allow_switch=True)
+        self.assertEqual(fake.current, "pinyin")
+
+    def test_kitty_tab_with_active_rule_preserves_pre_rule_im_across_tab_switches(self) -> None:
+        daemon, fake = make_multi_im_daemon(
+            initial_im="pinyin",
+            preferred_im="",
+            terminal_context_id="kitty:1:1:1",
+        )
+        daemon.terminal_process = "zsh"
+
+        # In Tab 1 (pinyin), open nvim -> English
+        daemon.terminal_process = "nvim"
+        daemon.evaluate_and_apply(allow_switch=True)
+        self.assertEqual(fake.current, "keyboard-us")
+
+        # Switch to Tab 2 (agy, user turns on rime)
+        daemon.terminal_context_id = "kitty:1:2:2"
+        daemon.terminal_process = "agy"
+        daemon.evaluate_and_apply(allow_switch=True)
+        self.assertEqual(fake.current, "keyboard-us")
+        daemon.handle_command(json.dumps({"cmd": "set_im", "value": "rime"}))
+        self.assertEqual(fake.current, "rime")
+
+        # Switch back to Tab 1 (still running nvim) -> English
+        daemon.terminal_context_id = "kitty:1:1:1"
+        daemon.terminal_process = "nvim"
+        daemon.evaluate_and_apply(allow_switch=True)
+        self.assertEqual(fake.current, "keyboard-us")
+
+        # Quit nvim in Tab 1 -> restores Tab 1's original pinyin!
+        daemon.terminal_process = "zsh"
+        daemon.evaluate_and_apply(allow_switch=True)
+        self.assertEqual(fake.current, "pinyin")
+
+        # Switch back to Tab 2 (agy) -> still restores Tab 2's rime!
+        daemon.terminal_context_id = "kitty:1:2:2"
+        daemon.terminal_process = "agy"
+        daemon.evaluate_and_apply(allow_switch=True)
+        self.assertEqual(fake.current, "rime")
 
     def test_multi_im_pinned_preferred_im_overrides_toggle_and_restore(self) -> None:
         daemon, fake = make_multi_im_daemon(initial_im="keyboard-us", preferred_im="rime")
@@ -334,16 +428,18 @@ Name=rime
         daemon.handle_command(json.dumps({"cmd": "cycle_im"}))
         self.assertEqual(fake.current, "rime")
 
-    def test_load_and_save_config_including_preferred_and_english_im(self) -> None:
+    def test_load_and_save_config_including_preferred_english_and_tab_isolation(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             cfg_path = os.path.join(tmpdir, "im-auto-switch.json")
             cfg = im_switcher.load_config(cfg_path)
             self.assertTrue(os.path.isfile(cfg_path))
             self.assertTrue(cfg["enabled"])
+            self.assertTrue(cfg["isolateTerminalTabs"])
             self.assertEqual(cfg["preferredIm"], "")
             self.assertEqual(cfg["englishIm"], "")
 
             cfg["enabled"] = False
+            cfg["isolateTerminalTabs"] = False
             cfg["preferredIm"] = "rime"
             cfg["englishIm"] = "keyboard-us"
             cfg["englishProcesses"] = ["nvim", "yazi"]
@@ -351,6 +447,7 @@ Name=rime
 
             reloaded = im_switcher.load_config(cfg_path)
             self.assertFalse(reloaded["enabled"])
+            self.assertFalse(reloaded["isolateTerminalTabs"])
             self.assertEqual(reloaded["preferredIm"], "rime")
             self.assertEqual(reloaded["englishIm"], "keyboard-us")
             self.assertEqual(reloaded["englishProcesses"], ["nvim", "yazi"])

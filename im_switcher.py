@@ -2,10 +2,10 @@
 """Lightweight Hyprland + Fcitx5 auto-switcher daemon for leat_lk.im-auto-switch.
 
 Uses Hyprland's native UNIX sockets (0% CPU when outside terminals), Kitty's
-remote-control socket for exact active tab/pane process detection, /proc + tmux
-fallback for other terminals, termios ICANON && !ECHO detection for terminal
-password prompts, and Fcitx5 D-Bus group metadata for accurate multi-IM
-selection and restoration.
+remote-control socket for exact active tab/pane process & context ID detection,
+/proc + tmux fallback for other terminals, termios ICANON && !ECHO detection
+for terminal password prompts, per-tab/pane IM isolation inside shared terminal
+windows, and direct Fcitx5 D-Bus control (with fcitx5-remote fallback).
 """
 
 from __future__ import annotations
@@ -21,13 +21,25 @@ import termios
 import time
 from typing import Any
 
+try:
+    from gi.repository import Gio, GLib  # type: ignore[import-not-found]
+except Exception:
+    Gio = None  # type: ignore[assignment]
+    GLib = None  # type: ignore[assignment]
+
 CONFIG_PATH = os.path.expanduser("~/.config/omarchy/im-auto-switch.json")
 MAX_CONFIG_BYTES = 65536
 MAX_RULES_PER_LIST = 120
 MAX_IMS = 32
+MAX_TRACKED_CONTEXTS = 200
 MAX_STRING_LEN = 80
-TERMINAL_POLL_SECONDS = 0.25
-FOCUS_SETTLE_SECONDS = 0.06
+KITTY_POLL_SECONDS = 0.08
+TERMINAL_POLL_SECONDS = 0.15
+FOCUS_SETTLE_SECONDS = 0.04
+
+FCITX_BUS = "org.fcitx.Fcitx5"
+FCITX_PATH = "/controller"
+FCITX_IFACE = "org.fcitx.Fcitx.Controller1"
 
 TERMINAL_CLASSES = {
     "kitty",
@@ -72,6 +84,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "enabled": True,
     "restoreOnLeave": True,
     "detectPasswordPrompt": True,
+    "isolateTerminalTabs": True,
     "preferredIm": "",
     "englishIm": "",
     "englishProcesses": [
@@ -181,6 +194,7 @@ def load_config(path: str = CONFIG_PATH) -> dict[str, Any]:
         "enabled": bool(DEFAULT_CONFIG["enabled"]),
         "restoreOnLeave": bool(DEFAULT_CONFIG["restoreOnLeave"]),
         "detectPasswordPrompt": bool(DEFAULT_CONFIG["detectPasswordPrompt"]),
+        "isolateTerminalTabs": bool(DEFAULT_CONFIG["isolateTerminalTabs"]),
         "preferredIm": str(DEFAULT_CONFIG["preferredIm"]),
         "englishIm": str(DEFAULT_CONFIG["englishIm"]),
         "englishProcesses": list(DEFAULT_CONFIG["englishProcesses"]),
@@ -204,6 +218,8 @@ def load_config(path: str = CONFIG_PATH) -> dict[str, Any]:
             cfg["restoreOnLeave"] = data["restoreOnLeave"]
         if isinstance(data.get("detectPasswordPrompt"), bool):
             cfg["detectPasswordPrompt"] = data["detectPasswordPrompt"]
+        if isinstance(data.get("isolateTerminalTabs"), bool):
+            cfg["isolateTerminalTabs"] = data["isolateTerminalTabs"]
         if isinstance(data.get("preferredIm"), str):
             pref = clean_im_id(data["preferredIm"])
             cfg["preferredIm"] = pref if pref and not is_direct_english_im(pref) else ""
@@ -259,18 +275,18 @@ def short_im_label(im_id: str, label: str, display_name: str) -> str:
 
 
 def parse_full_group_info(data: Any) -> tuple[str, list[dict[str, Any]]]:
-    """Parses Fcitx5 Controller1 FullInputMethodGroupInfo JSON `data` array."""
-    if not isinstance(data, list) or len(data) < 5:
+    """Parses Fcitx5 Controller1 FullInputMethodGroupInfo tuple/list data."""
+    if not isinstance(data, (list, tuple)) or len(data) < 5:
         return ("", [])
     default_im = clean_im_id(data[1])
     raw_items = data[4]
-    if not isinstance(raw_items, list):
+    if not isinstance(raw_items, (list, tuple)):
         return (default_im, [])
 
     seen: set[str] = set()
     ims: list[dict[str, Any]] = []
     for entry in raw_items:
-        if not isinstance(entry, list) or len(entry) < 6:
+        if not isinstance(entry, (list, tuple)) or len(entry) < 6:
             continue
         im_id = clean_im_id(entry[0])
         if not im_id or im_id in seen:
@@ -506,16 +522,22 @@ def normalize_proc_name(raw_name: str, pid: int = 0) -> str:
     return name
 
 
-def query_kitty_active(terminal_pid: int) -> tuple[str, str] | None:
-    """Queries Kitty's UNIX remote-control socket for the active pane process & TTY."""
+def kitty_socket_path(terminal_pid: int) -> str:
     runtime_dir = os.environ.get("XDG_RUNTIME_DIR", "")
     if not runtime_dir or terminal_pid <= 0:
-        return None
-    candidates = [
+        return ""
+    for candidate in (
         os.path.join(runtime_dir, f"omarchy-kitty-{terminal_pid}"),
         os.path.join(runtime_dir, f"kitty-{terminal_pid}"),
-    ]
-    sock_path = next((p for p in candidates if os.path.exists(p)), "")
+    ):
+        if os.path.exists(candidate):
+            return candidate
+    return ""
+
+
+def query_kitty_active(terminal_pid: int) -> tuple[str, str, str] | None:
+    """Queries Kitty's UNIX remote-control socket for (proc_name, tty_path, context_id)."""
+    sock_path = kitty_socket_path(terminal_pid)
     if not sock_path:
         return None
 
@@ -564,6 +586,11 @@ def query_kitty_active(terminal_pid: int) -> tuple[str, str] | None:
             (w for w in wins if w.get("is_active")), wins[0]
         )
 
+        osw_id = osw.get("id", 0)
+        tab_id = tab.get("id", 0)
+        win_id = win.get("id", 0)
+        context_id = f"kitty:{osw_id}:{tab_id}:{win_id}"
+
         fg_list = win.get("foreground_processes") or []
         fg_pid = int(win.get("pid") or 0)
         proc_name = ""
@@ -582,7 +609,7 @@ def query_kitty_active(terminal_pid: int) -> tuple[str, str] | None:
                 if not proc_name:
                     proc_name = normalize_proc_name(st[0], fg_pid)
                 tty_path = tty_path_from_nr(st[3])
-        return (proc_name, tty_path)
+        return (proc_name, tty_path, context_id)
     except Exception:
         return None
     finally:
@@ -592,10 +619,10 @@ def query_kitty_active(terminal_pid: int) -> tuple[str, str] | None:
             pass
 
 
-def query_proc_tree_active(terminal_pid: int) -> tuple[str, str]:
-    """Walks /proc children of terminal_pid to find foreground PTY process."""
+def query_proc_tree_active(terminal_pid: int) -> tuple[str, str, str]:
+    """Walks /proc children of terminal_pid to find (proc_name, tty_path, context_id)."""
     if terminal_pid <= 0:
-        return ("", "")
+        return ("", "", "")
     children: dict[int, list[int]] = {}
     procs: dict[int, tuple[str, int, int, int, int]] = {}
     try:
@@ -609,7 +636,7 @@ def query_proc_tree_active(terminal_pid: int) -> tuple[str, str]:
             procs[pid] = st
             children.setdefault(st[1], []).append(pid)
     except Exception:
-        return ("", "")
+        return ("", "", "")
 
     candidates: list[tuple[int, int, int, str, str]] = []
 
@@ -629,16 +656,17 @@ def query_proc_tree_active(terminal_pid: int) -> tuple[str, str]:
 
     walk(terminal_pid, 0)
     if not candidates:
-        return ("", "")
+        return ("", "", "")
     candidates.sort(key=lambda item: (item[0], item[1], item[2]))
     best = candidates[-1]
-    return (best[3], best[4])
+    ctx = f"tty:{best[4]}" if best[4] else ""
+    return (best[3], best[4], ctx)
 
 
-def query_tmux_active() -> tuple[str, str] | None:
+def query_tmux_active() -> tuple[str, str, str] | None:
     try:
         res = subprocess.run(
-            ["tmux", "display-message", "-p", "#{pane_current_command}\t#{pane_tty}"],
+            ["tmux", "display-message", "-p", "#{pane_current_command}\t#{pane_tty}\t#{pane_id}"],
             capture_output=True,
             text=True,
             timeout=0.2,
@@ -651,25 +679,32 @@ def query_tmux_active() -> tuple[str, str] | None:
             return None
         cmd = clean_str(parts[0], 48)
         tty = parts[1].strip() if len(parts) > 1 else ""
-        return (cmd, tty)
+        pane_id = clean_str(parts[2], 32) if len(parts) > 2 else ""
+        ctx = f"tmux:{pane_id}" if pane_id else (f"tty:{tty}" if tty else "")
+        return (cmd, tty, ctx)
     except Exception:
         return None
 
 
-def inspect_terminal(terminal_pid: int) -> tuple[str, bool]:
-    """Returns (foreground_process_name, is_password_prompt)."""
+def inspect_terminal(terminal_pid: int) -> tuple[str, bool, str, bool]:
+    """Returns (foreground_process_name, is_password_prompt, context_id, is_kitty)."""
     detected = query_kitty_active(terminal_pid)
+    is_kitty = detected is not None
     if detected is None:
         detected = query_proc_tree_active(terminal_pid)
-    proc_name, tty_path = detected
+    proc_name, tty_path, context_id = detected
 
     if proc_name.lower() == "tmux" or proc_name.lower().startswith("tmux:"):
         tmux_info = query_tmux_active()
         if tmux_info is not None:
-            proc_name, tty_path = tmux_info
+            tmux_cmd, tmux_tty, tmux_ctx = tmux_info
+            proc_name = tmux_cmd
+            tty_path = tmux_tty
+            if tmux_ctx:
+                context_id = f"{context_id}|{tmux_ctx}" if context_id else tmux_ctx
 
     is_pw = is_tty_password_prompt(tty_path) if tty_path else False
-    return (clean_str(proc_name, 48), is_pw)
+    return (clean_str(proc_name, 48), is_pw, clean_str(context_id, 64), is_kitty)
 
 
 class HyprlandClient:
@@ -780,8 +815,44 @@ class HyprlandClient:
 
 
 class FcitxController:
+    """Controls Fcitx5 via persistent Gio D-Bus (<0.2ms) with CLI fallback."""
+
+    def __init__(self) -> None:
+        self._bus: Any = None
+        if Gio is not None:
+            try:
+                self._bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            except Exception:
+                self._bus = None
+
+    def _dbus_call(self, method: str, args: Any = None, timeout_ms: int = 250) -> Any:
+        if self._bus is None or Gio is None:
+            return None
+        try:
+            res = self._bus.call_sync(
+                FCITX_BUS,
+                FCITX_PATH,
+                FCITX_IFACE,
+                method,
+                args,
+                None,
+                Gio.DBusCallFlags.NO_AUTO_START,
+                timeout_ms,
+                None,
+            )
+            return res.unpack()
+        except Exception:
+            return None
+
     def query(self) -> tuple[bool, int, str]:
         """Returns (available, state_int, current_im_name)."""
+        if self._bus is not None:
+            st = self._dbus_call("State")
+            if st is not None:
+                state = int(st[0])
+                cur = self._dbus_call("CurrentInputMethod")
+                im_name = clean_im_id(cur[0]) if cur else ""
+                return (True, state, im_name)
         try:
             r_state = subprocess.run(
                 ["fcitx5-remote"],
@@ -808,28 +879,43 @@ class FcitxController:
     def list_group_ims(self) -> tuple[str, list[dict[str, Any]]]:
         """Returns (group_default_im, available_ims) for the active Fcitx5 group."""
         group_name = ""
+        if self._bus is not None and GLib is not None:
+            grp = self._dbus_call("CurrentInputMethodGroup")
+            if grp and isinstance(grp[0], str):
+                group_name = clean_str(grp[0], 64)
+            if group_name:
+                info = self._dbus_call(
+                    "FullInputMethodGroupInfo",
+                    GLib.Variant("(s)", (group_name,)),
+                )
+                if info is not None:
+                    parsed = parse_full_group_info(info)
+                    if parsed[1]:
+                        return parsed
+
         try:
-            r_grp = subprocess.run(
-                [
-                    "busctl",
-                    "--user",
-                    "--timeout=0.4s",
-                    "--json=short",
-                    "call",
-                    "org.fcitx.Fcitx5",
-                    "/controller",
-                    "org.fcitx.Fcitx.Controller1",
-                    "CurrentInputMethodGroup",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=0.5,
-                check=False,
-            )
-            if r_grp.returncode == 0 and r_grp.stdout.strip():
-                grp_data = json.loads(r_grp.stdout).get("data")
-                if isinstance(grp_data, list) and grp_data and isinstance(grp_data[0], str):
-                    group_name = clean_str(grp_data[0], 64)
+            if not group_name:
+                r_grp = subprocess.run(
+                    [
+                        "busctl",
+                        "--user",
+                        "--timeout=0.4s",
+                        "--json=short",
+                        "call",
+                        FCITX_BUS,
+                        FCITX_PATH,
+                        FCITX_IFACE,
+                        "CurrentInputMethodGroup",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=0.5,
+                    check=False,
+                )
+                if r_grp.returncode == 0 and r_grp.stdout.strip():
+                    grp_data = json.loads(r_grp.stdout).get("data")
+                    if isinstance(grp_data, list) and grp_data and isinstance(grp_data[0], str):
+                        group_name = clean_str(grp_data[0], 64)
             if group_name:
                 r_info = subprocess.run(
                     [
@@ -838,9 +924,9 @@ class FcitxController:
                         "--timeout=0.4s",
                         "--json=short",
                         "call",
-                        "org.fcitx.Fcitx5",
-                        "/controller",
-                        "org.fcitx.Fcitx.Controller1",
+                        FCITX_BUS,
+                        FCITX_PATH,
+                        FCITX_IFACE,
                         "FullInputMethodGroupInfo",
                         "s",
                         group_name,
@@ -857,7 +943,7 @@ class FcitxController:
         except Exception:
             pass
 
-        # Fallback: parse Fcitx5 profile directly if busctl/D-Bus query failed.
+        # Fallback: parse Fcitx5 profile directly if D-Bus info failed.
         try:
             profile_path = default_fcitx_profile_path()
             if os.path.isfile(profile_path) and os.path.getsize(profile_path) <= MAX_CONFIG_BYTES:
@@ -871,6 +957,9 @@ class FcitxController:
         target = clean_im_id(im_name)
         if not target:
             return
+        if self._bus is not None and GLib is not None:
+            if self._dbus_call("SetCurrentIM", GLib.Variant("(s)", (target,))) is not None:
+                return
         try:
             subprocess.run(
                 ["fcitx5-remote", "-s", target],
@@ -881,41 +970,67 @@ class FcitxController:
         except Exception:
             pass
 
-    def set_english(self, english_im: str = "") -> None:
-        target = clean_im_id(english_im)
+    def _deactivate(self) -> None:
+        if self._bus is not None:
+            if self._dbus_call("Deactivate") is not None:
+                return
         try:
-            if target and is_direct_english_im(target):
-                self.set_im(target)
-                avail, _state, cur = self.query()
-                if avail and cur == target:
-                    return
             subprocess.run(["fcitx5-remote", "-c"], capture_output=True, timeout=0.4, check=False)
         except Exception:
             pass
 
-    def restore_im(self, im_name: str) -> None:
-        target = clean_im_id(im_name)
+    def _activate(self) -> None:
+        if self._bus is not None:
+            if self._dbus_call("Activate") is not None:
+                return
         try:
-            if target and not is_direct_english_im(target):
-                # Switch directly via -s first so multi-Chinese-IM setups don't
-                # flash Fcitx5's DefaultIM before landing on the desired IM.
-                self.set_im(target)
-                avail, state, cur = self.query()
-                if avail and state in (1, 2) and cur == target:
-                    return
             subprocess.run(["fcitx5-remote", "-o"], capture_output=True, timeout=0.4, check=False)
-            if target and not is_direct_english_im(target):
-                avail, _state, cur = self.query()
-                if avail and cur and cur != target:
-                    self.set_im(target)
         except Exception:
             pass
 
+    def set_english(self, english_im: str = "") -> None:
+        target = clean_im_id(english_im)
+        if target and is_direct_english_im(target):
+            self.set_im(target)
+            avail, _state, cur = self.query()
+            if avail and cur == target:
+                return
+        self._deactivate()
+
+    def restore_im(self, im_name: str) -> None:
+        target = clean_im_id(im_name)
+        if target and not is_direct_english_im(target):
+            # Switch directly via SetCurrentIM first so multi-Chinese-IM setups
+            # don't flash Fcitx5's DefaultIM before landing on the desired IM.
+            self.set_im(target)
+            avail, state, cur = self.query()
+            if avail and state in (1, 2) and cur == target:
+                return
+        self._activate()
+        if target and not is_direct_english_im(target):
+            avail, _state, cur = self.query()
+            if avail and cur and cur != target:
+                self.set_im(target)
+
     def toggle(self) -> None:
+        if self._bus is not None:
+            if self._dbus_call("Toggle") is not None:
+                return
         try:
             subprocess.run(["fcitx5-remote", "-t"], capture_output=True, timeout=0.4, check=False)
         except Exception:
             pass
+
+
+def _lru_set(mapping: dict[str, str], key: str, value: str, limit: int = MAX_TRACKED_CONTEXTS) -> None:
+    if not key:
+        return
+    if key in mapping:
+        del mapping[key]
+    mapping[key] = value
+    while len(mapping) > limit:
+        oldest = next(iter(mapping))
+        del mapping[oldest]
 
 
 class AutoSwitchDaemon:
@@ -933,7 +1048,9 @@ class AutoSwitchDaemon:
         self.window_title = ""
         self.window_pid = 0
         self.is_terminal = False
+        self.is_kitty = False
         self.terminal_process = ""
+        self.terminal_context_id = ""
         self.password_prompt = False
 
         self.fcitx_available = False
@@ -947,13 +1064,29 @@ class AutoSwitchDaemon:
         self.matched_rule_detail = ""
         self.active_rule_key = ""
 
-        # Map window_addr -> saved non-English IM name to restore when rule clears.
-        self.restore_per_window: dict[str, str] = {}
+        # Track the last active OS window & terminal tab/pane context so switches
+        # between Kitty tabs or tmux panes inside the same OS window isolate IMs.
+        self.last_window_addr = ""
+        self.last_context_key = ""
+
+        # Map context_key (window_addr or window_addr|terminal_context_id) ->
+        # saved non-English IM to restore when an English rule clears.
+        self.restore_per_context: dict[str, str] = {}
+        # Map context_key -> per-tab/pane user IM state (e.g. "pinyin", "rime",
+        # or "keyboard-us") for Kitty tabs / tmux panes sharing one Fcitx5 IC.
+        self.pane_im_state: dict[str, str] = {}
         # Modal/overlay restore (for polkit/lock overlays).
         self.modal_restore_im = ""
         self.pending_settle_at = 0.0
         self._last_emitted_json = ""
         self._stdin_buf = ""
+
+    def current_context_key(self) -> str:
+        if not self.window_addr:
+            return ""
+        if self.is_terminal and self.terminal_context_id:
+            return f"{self.window_addr}|{self.terminal_context_id}"
+        return self.window_addr
 
     def _im_ids(self) -> set[str]:
         return {str(item.get("id") or "") for item in self.available_ims if item.get("id")}
@@ -981,7 +1114,7 @@ class AutoSwitchDaemon:
 
         Priority:
         1. User-pinned `preferredIm` (if valid in the current Fcitx5 group)
-        2. Per-window / modal `saved_im` captured before entering a rule
+        2. Per-context / modal `saved_im` captured before entering a rule
         3. Last observed non-English IM (`last_non_english_im`)
         4. Current Fcitx5 group's `DefaultIM` (if non-English)
         5. First non-English IM in the current Fcitx5 group
@@ -1008,18 +1141,28 @@ class AutoSwitchDaemon:
                 return im_id
         return ""
 
-    def _record_current_im(self, im_name: str) -> None:
+    def _record_current_im(self, im_name: str, *, record_pane: bool = False) -> None:
         cleaned = clean_im_id(im_name)
         if cleaned and not is_direct_english_im(cleaned):
             self.last_non_english_im = cleaned
+        if (
+            record_pane
+            and self.is_terminal
+            and self.terminal_context_id
+            and not self.active_rule_key
+            and self.pending_settle_at == 0.0
+            and cleaned
+        ):
+            _lru_set(self.pane_im_state, self.current_context_key(), cleaned)
 
     def emit_state(self, force: bool = False) -> None:
+        ctx_key = self.current_context_key()
         saved_target = ""
         if self.cfg.get("restoreOnLeave", True):
             if self.modal_restore_im:
                 saved_target = self.modal_restore_im
-            elif self.window_addr and self.window_addr in self.restore_per_window:
-                saved_target = self.restore_per_window[self.window_addr]
+            elif ctx_key and ctx_key in self.restore_per_context:
+                saved_target = self.restore_per_context[ctx_key]
         will_restore = bool(saved_target)
         restore_target_id = self.resolve_active_im(saved_target) if will_restore else ""
         restore_entry = self._im_entry(restore_target_id) if restore_target_id else None
@@ -1037,6 +1180,7 @@ class AutoSwitchDaemon:
             "enabled": bool(self.cfg["enabled"]),
             "restoreOnLeave": bool(self.cfg["restoreOnLeave"]),
             "detectPasswordPrompt": bool(self.cfg["detectPasswordPrompt"]),
+            "isolateTerminalTabs": bool(self.cfg["isolateTerminalTabs"]),
             "fcitxAvailable": self.fcitx_available,
             "currentIm": self.current_im,
             "currentImName": cur_name,
@@ -1068,13 +1212,13 @@ class AutoSwitchDaemon:
             sys.stdout.write(encoded + "\n")
             sys.stdout.flush()
 
-    def refresh_fcitx(self) -> None:
+    def refresh_fcitx(self, *, record_pane: bool = False) -> None:
         avail, state, im = self.fcitx.query()
         self.fcitx_available = avail
         self.fcitx_state = state
         self.current_im = im
         if avail and state in (1, 2):
-            self._record_current_im(im)
+            self._record_current_im(im, record_pane=record_pane)
 
     def refresh_ims(self) -> None:
         default_im, ims = self.fcitx.list_group_ims()
@@ -1094,17 +1238,23 @@ class AutoSwitchDaemon:
         self.window_pid = int(win.get("pid") or 0)
         self.is_terminal = is_terminal_window(win) if self.window_addr else False
         if not self.is_terminal:
+            self.is_kitty = False
             self.terminal_process = ""
+            self.terminal_context_id = ""
             self.password_prompt = False
         return self.window_addr != old_addr
 
     def refresh_terminal_state(self) -> None:
         if self.is_terminal and self.window_pid > 0:
-            proc, is_pw = inspect_terminal(self.window_pid)
+            proc, is_pw, ctx_id, is_kitty = inspect_terminal(self.window_pid)
             self.terminal_process = proc
             self.password_prompt = is_pw
+            self.terminal_context_id = ctx_id
+            self.is_kitty = is_kitty
         else:
+            self.is_kitty = False
             self.terminal_process = ""
+            self.terminal_context_id = ""
             self.password_prompt = False
 
     def evaluate_and_apply(self, *, allow_switch: bool = True) -> None:
@@ -1120,8 +1270,12 @@ class AutoSwitchDaemon:
         self.matched_rule_type = rule_type
         self.matched_rule_detail = rule_detail
 
+        ctx_key = self.current_context_key()
+
         if not self.cfg.get("enabled", True):
             self.active_rule_key = ""
+            self.last_window_addr = self.window_addr
+            self.last_context_key = ctx_key
             self.emit_state()
             return
 
@@ -1129,18 +1283,76 @@ class AutoSwitchDaemon:
         new_key = (
             f"{rule_type}:{rule_detail}"
             if is_modal_rule
-            else (f"{self.window_addr}|{rule_type}:{rule_detail}" if rule_type else "")
+            else (f"{ctx_key}|{rule_type}:{rule_detail}" if rule_type else "")
         )
 
         if not allow_switch:
             self.emit_state()
             return
 
-        if new_key != self.active_rule_key:
-            prev_key = self.active_rule_key
+        prev_win = self.last_window_addr
+        prev_ctx = self.last_context_key
+        prev_rule_key = self.active_rule_key
+        same_window_tab_switch = bool(
+            self.cfg.get("isolateTerminalTabs", True)
+            and self.is_terminal
+            and self.window_addr
+            and self.window_addr == prev_win
+            and prev_ctx
+            and ctx_key
+            and ctx_key != prev_ctx
+        )
+
+        if same_window_tab_switch:
+            # Kitty tabs / tmux panes share a single Fcitx5 input context inside
+            # the OS window, so Fcitx5 still holds `prev_ctx`'s live IM right now.
+            self.refresh_fcitx(record_pane=False)
+            if (
+                not prev_rule_key
+                and self.fcitx_available
+                and self.fcitx_state in (1, 2)
+                and self.current_im
+            ):
+                _lru_set(self.pane_im_state, prev_ctx, self.current_im)
+
+            self.active_rule_key = new_key
+            self.last_window_addr = self.window_addr
+            self.last_context_key = ctx_key
+
+            if self.fcitx_available and self.fcitx_state in (1, 2):
+                if new_key:
+                    # Target tab/pane is currently in an English-only rule (e.g. nvim).
+                    # Keep its own saved pre-rule IM intact; switch Fcitx5 to English.
+                    if not is_direct_english_im(self.current_im):
+                        self.fcitx.set_english(self.resolve_english_im())
+                        self.refresh_fcitx(record_pane=False)
+                else:
+                    # Target tab/pane is NOT in a rule: restore its own saved IM
+                    # (defaulting to English for a freshly opened tab/pane so the
+                    # previous tab's Chinese never leaks into it).
+                    desired_im = self.pane_im_state.get(ctx_key, "")
+                    if not desired_im and ctx_key in self.restore_per_context:
+                        desired_im = self.restore_per_context.pop(ctx_key)
+                    if desired_im and not is_direct_english_im(desired_im):
+                        if self.current_im != desired_im:
+                            self.fcitx.restore_im(desired_im)
+                            self.refresh_fcitx(record_pane=False)
+                    else:
+                        if not is_direct_english_im(self.current_im):
+                            self.fcitx.set_english(self.resolve_english_im())
+                            self.refresh_fcitx(record_pane=False)
+                        if self.current_im:
+                            _lru_set(self.pane_im_state, ctx_key, self.current_im)
+            self.emit_state()
+            return
+
+        self.last_window_addr = self.window_addr
+        self.last_context_key = ctx_key
+
+        if new_key != prev_rule_key:
             self.active_rule_key = new_key
 
-            self.refresh_fcitx()
+            self.refresh_fcitx(record_pane=False)
             if new_key:
                 # Entered a matched English-only rule context.
                 if (
@@ -1151,19 +1363,22 @@ class AutoSwitchDaemon:
                     if is_modal_rule:
                         if not self.modal_restore_im:
                             self.modal_restore_im = self.current_im
-                    elif self.window_addr:
-                        self.restore_per_window.setdefault(self.window_addr, self.current_im)
+                    elif ctx_key:
+                        if ctx_key not in self.restore_per_context:
+                            _lru_set(self.restore_per_context, ctx_key, self.current_im)
+                        if self.is_terminal and self.terminal_context_id:
+                            _lru_set(self.pane_im_state, ctx_key, self.current_im)
                     self.fcitx.set_english(self.resolve_english_im())
-                    self.refresh_fcitx()
+                    self.refresh_fcitx(record_pane=False)
             else:
                 # Left a rule context (or focused a non-rule window).
                 if self.cfg.get("restoreOnLeave", True) and self.fcitx_available:
                     saved_im = ""
-                    if prev_key.startswith(("layer:", "session_lock:")) and self.modal_restore_im:
+                    if prev_rule_key.startswith(("layer:", "session_lock:")) and self.modal_restore_im:
                         saved_im = self.modal_restore_im
                         self.modal_restore_im = ""
-                    elif self.window_addr and self.window_addr in self.restore_per_window:
-                        saved_im = self.restore_per_window.pop(self.window_addr)
+                    elif ctx_key and ctx_key in self.restore_per_context:
+                        saved_im = self.restore_per_context.pop(ctx_key)
 
                     if (
                         saved_im
@@ -1172,7 +1387,16 @@ class AutoSwitchDaemon:
                     ):
                         target_im = self.resolve_active_im(saved_im)
                         self.fcitx.restore_im(target_im)
-                        self.refresh_fcitx()
+                        self.refresh_fcitx(record_pane=True)
+        elif (
+            not new_key
+            and self.is_terminal
+            and self.terminal_context_id
+            and self.fcitx_available
+            and self.fcitx_state in (1, 2)
+            and self.current_im
+        ):
+            _lru_set(self.pane_im_state, ctx_key, self.current_im)
 
         self.emit_state()
 
@@ -1191,16 +1415,16 @@ class AutoSwitchDaemon:
         if cmd == "set_enabled":
             self.cfg["enabled"] = bool(msg.get("value"))
             if not self.cfg["enabled"]:
-                self.restore_per_window.clear()
+                self.restore_per_context.clear()
                 self.modal_restore_im = ""
                 self.active_rule_key = ""
             save_config(self.cfg)
-            self.refresh_fcitx()
+            self.refresh_fcitx(record_pane=False)
             self.evaluate_and_apply(allow_switch=self.cfg["enabled"])
         elif cmd == "set_restore_on_leave":
             self.cfg["restoreOnLeave"] = bool(msg.get("value"))
             if not self.cfg["restoreOnLeave"]:
-                self.restore_per_window.clear()
+                self.restore_per_context.clear()
                 self.modal_restore_im = ""
             save_config(self.cfg)
             self.emit_state(force=True)
@@ -1209,8 +1433,14 @@ class AutoSwitchDaemon:
             save_config(self.cfg)
             self.refresh_terminal_state()
             self.evaluate_and_apply(allow_switch=True)
+        elif cmd == "set_isolate_terminal_tabs":
+            self.cfg["isolateTerminalTabs"] = bool(msg.get("value"))
+            if not self.cfg["isolateTerminalTabs"]:
+                self.pane_im_state.clear()
+            save_config(self.cfg)
+            self.emit_state(force=True)
         elif cmd == "toggle_im":
-            self.refresh_fcitx()
+            self.refresh_fcitx(record_pane=False)
             if self.fcitx_available and not is_direct_english_im(self.current_im):
                 self._record_current_im(self.current_im)
                 self.fcitx.set_english(self.resolve_english_im())
@@ -1222,10 +1452,10 @@ class AutoSwitchDaemon:
                     self.fcitx.toggle()
             else:
                 self.fcitx.toggle()
-            self.refresh_fcitx()
-            # If the user manually toggled IM while in a non-rule state, clear stale restore.
-            if not self.active_rule_key and self.window_addr:
-                self.restore_per_window.pop(self.window_addr, None)
+            self.refresh_fcitx(record_pane=True)
+            ctx_key = self.current_context_key()
+            if not self.active_rule_key and ctx_key:
+                self.restore_per_context.pop(ctx_key, None)
             self.emit_state(force=True)
         elif cmd == "set_im":
             target = clean_im_id(msg.get("value") or "")
@@ -1235,14 +1465,15 @@ class AutoSwitchDaemon:
                 else:
                     self._record_current_im(target)
                     self.fcitx.restore_im(target)
-                self.refresh_fcitx()
-                if not self.active_rule_key and self.window_addr:
-                    self.restore_per_window.pop(self.window_addr, None)
+                self.refresh_fcitx(record_pane=True)
+                ctx_key = self.current_context_key()
+                if not self.active_rule_key and ctx_key:
+                    self.restore_per_context.pop(ctx_key, None)
                 self.emit_state(force=True)
         elif cmd == "cycle_im":
             if not self.available_ims:
                 self.refresh_ims()
-            self.refresh_fcitx()
+            self.refresh_fcitx(record_pane=False)
             ids = [str(item.get("id") or "") for item in self.available_ims if item.get("id")]
             if len(ids) >= 2:
                 try:
@@ -1255,13 +1486,14 @@ class AutoSwitchDaemon:
                 else:
                     self._record_current_im(next_im)
                     self.fcitx.restore_im(next_im)
-                self.refresh_fcitx()
-                if not self.active_rule_key and self.window_addr:
-                    self.restore_per_window.pop(self.window_addr, None)
+                self.refresh_fcitx(record_pane=True)
+                ctx_key = self.current_context_key()
+                if not self.active_rule_key and ctx_key:
+                    self.restore_per_context.pop(ctx_key, None)
                 self.emit_state(force=True)
             else:
                 self.fcitx.toggle()
-                self.refresh_fcitx()
+                self.refresh_fcitx(record_pane=True)
                 self.emit_state(force=True)
         elif cmd == "set_preferred_im":
             raw_val = msg.get("value")
@@ -1327,7 +1559,7 @@ class AutoSwitchDaemon:
                 self.fcitx_available = True
                 self.current_im = hinted
                 self.fcitx_state = 1 if is_direct_english_im(hinted) else 2
-                self._record_current_im(hinted)
+                self._record_current_im(hinted, record_pane=True)
                 if not self._im_entry(hinted):
                     self.refresh_ims()
                 self.emit_state()
@@ -1335,7 +1567,7 @@ class AutoSwitchDaemon:
             self.refresh_ims()
             self.refresh_window()
             self.refresh_terminal_state()
-            self.refresh_fcitx()
+            self.refresh_fcitx(record_pane=True)
             self.evaluate_and_apply(allow_switch=True)
 
     def read_stdin_commands(self) -> bool:
@@ -1353,6 +1585,9 @@ class AutoSwitchDaemon:
             self.handle_command(line)
         return True
 
+    def _terminal_poll_interval(self) -> float:
+        return KITTY_POLL_SECONDS if self.is_kitty else TERMINAL_POLL_SECONDS
+
     def run(self) -> None:
         os.set_blocking(sys.stdin.fileno(), False)
         self.hypr.connect_events()
@@ -1360,7 +1595,7 @@ class AutoSwitchDaemon:
         self.refresh_ims()
         self.refresh_window()
         self.refresh_terminal_state()
-        self.refresh_fcitx()
+        self.refresh_fcitx(record_pane=True)
         self.evaluate_and_apply(allow_switch=True)
         self.emit_state(force=True)
 
@@ -1381,12 +1616,13 @@ class AutoSwitchDaemon:
             if self.hypr.ev_sock is not None:
                 fds.append(self.hypr.ev_sock)
 
+            poll_interval = self._terminal_poll_interval()
             timeout: float | None = None
             if self.pending_settle_at > 0:
                 timeout = max(0.01, self.pending_settle_at - now)
             elif self.is_terminal and self.cfg.get("enabled", True) and not self.session_locked:
                 elapsed = now - last_term_scan
-                timeout = max(0.02, TERMINAL_POLL_SECONDS - elapsed)
+                timeout = max(0.015, poll_interval - elapsed)
             elif self.hypr.ev_sock is None:
                 timeout = 2.0
 
@@ -1445,21 +1681,27 @@ class AutoSwitchDaemon:
             if self.pending_settle_at > 0 and now >= self.pending_settle_at:
                 self.pending_settle_at = 0.0
                 self.refresh_terminal_state()
-                self.refresh_fcitx()
+                self.refresh_fcitx(record_pane=False)
                 self.evaluate_and_apply(allow_switch=True)
 
+            poll_interval = self._terminal_poll_interval()
             if (
                 self.is_terminal
                 and self.cfg.get("enabled", True)
                 and not self.session_locked
                 and self.pending_settle_at == 0.0
-                and now - last_term_scan >= TERMINAL_POLL_SECONDS
+                and now - last_term_scan >= poll_interval
             ):
                 last_term_scan = now
                 old_proc = self.terminal_process
                 old_pw = self.password_prompt
+                old_ctx = self.terminal_context_id
                 self.refresh_terminal_state()
-                if self.terminal_process != old_proc or self.password_prompt != old_pw:
+                if (
+                    self.terminal_process != old_proc
+                    or self.password_prompt != old_pw
+                    or self.terminal_context_id != old_ctx
+                ):
                     self.evaluate_and_apply(allow_switch=True)
 
         self.hypr.close_events()

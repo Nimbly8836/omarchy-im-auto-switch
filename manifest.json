@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "leat_lk.im-auto-switch",
   "name": "IM Auto Switch",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "author": "leat_lk",
   "license": "MIT",
   "description": "Automatically switches Fcitx5 to English in vim, yazi, password prompts, and configured apps, restoring Chinese on leave",
